@@ -97,6 +97,8 @@ class NodeworksJeiPlugin : IModPlugin {
         //  via IRecipeSlotsView instead of pattern-matching on a concrete recipe class.
         registration.addUniversalRecipeTransferHandler(ProcessingSetTransferHandler())
         registration.addRecipeTransferHandler(InventoryTerminalTransferHandler(), RecipeTypes.CRAFTING)
+        // Every other recipe type: [+] requests the output from the network's autocrafting.
+        registration.addUniversalRecipeTransferHandler(InventoryTerminalCraftOutputHandler(registration.transferHelper))
     }
 
     override fun registerGuiHandlers(registration: IGuiHandlerRegistration) {
@@ -208,6 +210,10 @@ class InventoryTerminalTransferHandler :
         doTransfer: Boolean
     ): IRecipeTransferError? {
         val inputSlots = recipeSlots.getSlotViews(RecipeIngredientRole.INPUT)
+        val probe = probeInputs(container, player, inputSlots)
+        // Ctrl+click on [+] also asks the network to autocraft whatever is missing but
+        // craftable, same as AE2 and Refined Storage. Plain click only fills the grid.
+        val craftMissing = probe.craftable.isNotEmpty() && damien.nodeworks.compat.hasControlDownCompat()
         if (doTransfer) {
             // (kinda grabbed from AE2, thank you for having this, don't kill me :pray:)
             // Ship the recipe id and per-slot displayed-stack
@@ -229,32 +235,58 @@ class InventoryTerminalTransferHandler :
                     fallback,
                 )
             )
+            if (craftMissing) requestMissingCrafts(container, probe.craftable)
         }
 
         // Probe missing on every call so the [+] button gets the cosmetic
-        // red highlight on hover. Returning a COSMETIC error keeps the
-        // button clickable, the player can still queue a partial transfer.
-        val missing = findMissingInputs(container, player, inputSlots)
-        return if (missing.isEmpty()) null else MissingIngredientsError(missing)
+        // highlight on hover. Returning a COSMETIC error keeps the button
+        // clickable, the player can still queue a partial transfer.
+        if (probe.missing.isEmpty() && probe.craftable.isEmpty()) return null
+        return MissingIngredientsError(probe.missing, probe.craftable.map { it.slot }, craftMissing)
+    }
+
+    /** A recipe input nothing in stock covers, but the network can autocraft. */
+    private class CraftableSlot(val slot: IRecipeSlotView, val entry: damien.nodeworks.screen.InventoryRepo.RepoEntry, val count: Int)
+
+    private class Probe(val missing: List<IRecipeSlotView>, val craftable: List<CraftableSlot>)
+
+    /** Opens the terminal's craft dialogue for each missing craftable input, one item per
+     *  dialogue, prefilled with how many the recipe still needs. */
+    private fun requestMissingCrafts(
+        menu: damien.nodeworks.screen.InventoryTerminalMenu,
+        craftable: List<CraftableSlot>,
+    ) {
+        val screen = damien.nodeworks.screen.InventoryTerminalScreen.activeScreen ?: return
+        if (screen.menu !== menu) return
+        val requests = LinkedHashMap<VariantKey, damien.nodeworks.screen.InventoryTerminalScreen.CraftRequest>()
+        for (c in craftable) {
+            val info = c.entry.info
+            val key = VariantKey(info.itemId, info.componentsPatch)
+            val prev = requests[key]
+            requests[key] = prev?.copy(count = prev.count + c.count)
+                ?: damien.nodeworks.screen.InventoryTerminalScreen.CraftRequest(info.itemId, info.name, info.componentsPatch, c.count)
+        }
+        screen.requestCrafts(requests.values.toList())
     }
 
     /**
      * For each recipe input slot, decide whether any of its accepted items can be sourced
      * from the player's inventory, the crafting grid the [+] would overwrite, the
      * network, or a finished craft held in the pinned row. Greedy first-fit with running
-     * availability so one stack does not satisfy several slots.
+     * availability so one stack does not satisfy several slots. A slot nothing covers is
+     * craftable when the network can autocraft one of its accepted items, else missing.
      *
      * Stock is tallied per item id and component variant. A slot that shows a plain item
      * is a plain ingredient and any variant of that item serves it, as the server fill
      * takes plain copies first and any variant after. A slot that shows a specific
      * variant is only served by that variant.
      */
-    private fun findMissingInputs(
+    private fun probeInputs(
         menu: damien.nodeworks.screen.InventoryTerminalMenu,
         player: Player,
         inputSlots: List<IRecipeSlotView>,
-    ): List<IRecipeSlotView> {
-        if (inputSlots.isEmpty()) return emptyList()
+    ): Probe {
+        if (inputSlots.isEmpty()) return Probe(emptyList(), emptyList())
 
         val available = HashMap<VariantKey, Long>()
         fun add(itemId: String, patch: net.minecraft.core.component.DataComponentPatch, count: Long) {
@@ -269,8 +301,8 @@ class InventoryTerminalTransferHandler :
         for (i in 0 until 9) add(menu.craftingContainer.getItem(i))
         // Only query the repo for ids the recipe mentions, so a huge network does not pay
         // for every stored item id every probe.
-        val screen = damien.nodeworks.screen.InventoryTerminalScreen.activeScreen
-        if (screen != null && screen.menu === menu) {
+        val screen = damien.nodeworks.screen.InventoryTerminalScreen.activeScreen?.takeIf { it.menu === menu }
+        if (screen != null) {
             // The grid entries arrive with the craft queue's reserved counts taken out, so
             // items a finished craft holds in the pinned row only show up here. The fill
             // on the server takes from storage directly, so they are usable.
@@ -285,6 +317,7 @@ class InventoryTerminalTransferHandler :
         }
 
         val missing = mutableListOf<IRecipeSlotView>()
+        val craftable = mutableListOf<CraftableSlot>()
         for (slot in inputSlots) {
             val candidates = slot.getItemStacks().toList()
             if (candidates.isEmpty()) continue  // no-ingredient slot, does not count as missing
@@ -296,9 +329,16 @@ class InventoryTerminalTransferHandler :
                     break
                 }
             }
-            if (!satisfied) missing.add(slot)
+            if (satisfied) continue
+            val craft = screen?.let { s ->
+                candidates.firstNotNullOfOrNull { stack ->
+                    val id = BuiltInRegistries.ITEM.getKey(stack.item)?.toString() ?: return@firstNotNullOfOrNull null
+                    s.repo.findCraftable(id, stack.componentsPatch)?.let { CraftableSlot(slot, it, stack.count) }
+                }
+            }
+            if (craft != null) craftable.add(craft) else missing.add(slot)
         }
-        return missing
+        return Probe(missing, craftable)
     }
 
     /** Item id plus components. [DataComponentPatch] compares structurally, so two
@@ -336,12 +376,18 @@ class InventoryTerminalTransferHandler :
     }
 }
 
-/** Cosmetic transfer error that highlights missing recipe slots in red
- *  without disabling the [+] button, mirrors vanilla's crafting-table UX. */
+/** Cosmetic transfer error that highlights missing recipe slots in red and slots the
+ *  network can autocraft in blue, without disabling the [+] button. Mirrors vanilla's
+ *  crafting-table UX plus AE2's "Ctrl + click to craft unavailable items". */
 private class MissingIngredientsError(
     private val missingSlots: List<IRecipeSlotView>,
+    private val craftableSlots: List<IRecipeSlotView>,
+    private val craftMissing: Boolean,
 ) : IRecipeTransferError {
     override fun getType(): IRecipeTransferError.Type = IRecipeTransferError.Type.COSMETIC
+
+    override fun getButtonHighlightColor(): Int =
+        if (missingSlots.isEmpty()) CRAFTABLE_BUTTON_COLOR else DEFAULT_BUTTON_COLOR
 
     override fun showError(
         guiGraphics: GuiGraphicsExtractor,
@@ -357,18 +403,83 @@ private class MissingIngredientsError(
         guiGraphics.pose().pushMatrix()
         guiGraphics.pose().translate(recipeX.toFloat(), recipeY.toFloat())
         for (slot in missingSlots) slot.drawHighlight(guiGraphics, MISSING_COLOR)
+        for (slot in craftableSlots) slot.drawHighlight(guiGraphics, CRAFTABLE_COLOR)
         guiGraphics.pose().popMatrix()
     }
 
     override fun getTooltip(tooltip: ITooltipBuilder) {
-        tooltip.add(Component.translatable("tooltip.nodeworks.missing_ingredients"))
+        if (missingSlots.isNotEmpty()) {
+            tooltip.add(Component.translatable("tooltip.nodeworks.missing_ingredients").withStyle { it.withColor(0xFF5555) })
+        }
+        if (craftableSlots.isNotEmpty()) {
+            val key = if (craftMissing) "tooltip.nodeworks.jei.will_craft_missing" else "tooltip.nodeworks.jei.ctrl_craft_missing"
+            tooltip.add(Component.translatable(key).withStyle { it.withColor(0x5577FF) })
+        }
     }
 
-    override fun getMissingCountHint(): Int = missingSlots.size
+    override fun getMissingCountHint(): Int = missingSlots.size + craftableSlots.size
 
     companion object {
         /** Semi-transparent red wash, matches JEI's default error overlay. */
         private const val MISSING_COLOR: Int = 0x66FF0000.toInt()
+        /** Blue wash for inputs the network can autocraft, same tint AE2 uses. */
+        private const val CRAFTABLE_COLOR: Int = 0x400000FF
+        private const val CRAFTABLE_BUTTON_COLOR: Int = 0x804040FF.toInt()
+        /** JEI's own orange button tint, used while anything is plain missing. */
+        private const val DEFAULT_BUTTON_COLOR: Int = 0x80FFA500.toInt()
+    }
+}
+
+// ── Inventory Terminal: request the output of any other recipe (+) ──
+
+/**
+ * For recipe types the grid cannot fill (smelting, modded machines, ...), the [+] button
+ * opens the terminal's craft dialogue for the recipe's output when the network can
+ * autocraft it. Hidden for outputs the network has no recipe for. Crafting recipes keep
+ * [InventoryTerminalTransferHandler], JEI prefers a type-specific handler over this one.
+ */
+class InventoryTerminalCraftOutputHandler(
+    private val helper: mezz.jei.api.recipe.transfer.IRecipeTransferHandlerHelper,
+) : IUniversalRecipeTransferHandler<damien.nodeworks.screen.InventoryTerminalMenu> {
+
+    override fun getContainerClass(): Class<out damien.nodeworks.screen.InventoryTerminalMenu> =
+        damien.nodeworks.screen.InventoryTerminalMenu::class.java
+
+    override fun getMenuType(): Optional<MenuType<damien.nodeworks.screen.InventoryTerminalMenu>> =
+        Optional.of(ModScreenHandlers.INVENTORY_TERMINAL)
+
+    override fun transferRecipe(
+        container: damien.nodeworks.screen.InventoryTerminalMenu,
+        recipe: Any,
+        recipeSlots: IRecipeSlotsView,
+        player: Player,
+        maxTransfer: Boolean,
+        doTransfer: Boolean
+    ): IRecipeTransferError? {
+        val screen = damien.nodeworks.screen.InventoryTerminalScreen.activeScreen
+            ?.takeIf { it.menu === container } ?: return helper.createInternalError()
+        val entry = recipeSlots.getSlotViews(RecipeIngredientRole.OUTPUT).asSequence()
+            .flatMap { it.getItemStacks().iterator().asSequence() }
+            .firstNotNullOfOrNull { stack ->
+                val id = BuiltInRegistries.ITEM.getKey(stack.item)?.toString() ?: return@firstNotNullOfOrNull null
+                screen.repo.findCraftable(id, stack.componentsPatch)
+            } ?: return helper.createInternalError()
+        if (doTransfer) {
+            val info = entry.info
+            screen.requestCrafts(listOf(
+                damien.nodeworks.screen.InventoryTerminalScreen.CraftRequest(info.itemId, info.name, info.componentsPatch, 1)
+            ))
+        }
+        return CraftOutputHint(entry.info.name)
+    }
+}
+
+/** Cosmetic "error" that only carries the tooltip for [InventoryTerminalCraftOutputHandler]. */
+private class CraftOutputHint(private val name: String) : IRecipeTransferError {
+    override fun getType(): IRecipeTransferError.Type = IRecipeTransferError.Type.COSMETIC
+    override fun getButtonHighlightColor(): Int = 0x804040FF.toInt()
+    override fun getTooltip(tooltip: ITooltipBuilder) {
+        tooltip.add(Component.translatable("tooltip.nodeworks.jei.request_output", name).withStyle { it.withColor(0x5577FF) })
     }
 }
 
