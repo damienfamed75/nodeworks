@@ -165,6 +165,21 @@ class InventoryRepo {
         }
     }
 
+    /** The craftable entry for [itemId], used by JEI to tell which missing recipe inputs the
+     *  network can autocraft. A non-empty [patch] only matches that exact variant. An
+     *  empty one prefers the plain item and falls back to any craftable variant. */
+    fun findCraftable(itemId: String, patch: net.minecraft.core.component.DataComponentPatch): RepoEntry? {
+        val serials = serialsByItem[itemId] ?: return null
+        var fallback: RepoEntry? = null
+        for (serial in serials) {
+            val entry = entries[serial] ?: continue
+            if (entry.isFluid || !entry.info.isCraftable) continue
+            if (entry.info.componentsPatch == patch) return entry
+            if (patch.isEmpty && fallback == null) fallback = entry
+        }
+        return fallback
+    }
+
     /** Rebuild the filtered/sorted view if dirty. Call once per frame before reading view. */
     fun ensureUpdated() {
         if (viewDirty) {
