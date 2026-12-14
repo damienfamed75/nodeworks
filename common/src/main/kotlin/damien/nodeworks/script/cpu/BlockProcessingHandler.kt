@@ -65,94 +65,16 @@ object BlockProcessingHandler {
         data class Failed(val reason: String) : InvokeResult()
     }
 
-    /**
-     * Run one handler invocation: route this batch's inputs from the CPU
-     * buffer into the front micro-network's channel-filtered cards, then
-     * register the output pull on the front micro-network's output cards.
-     *
-     * Atomicity contract: if **any** input slot can't be routed, **no** items
-     * leave the buffer (each per-slot move is itself atomic, and the function
-     * unwinds successful moves on a later failure by returning items to the
-     * buffer). Mirrors the Lua handler's implicit "all or nothing" guarantee
-     * the executor's conservation check enforces.
-     */
-    fun invoke(
+    /** Register the output pull for inputs that just went in. */
+    private fun startJob(
         cpu: CraftingCoreBlockEntity,
         level: ServerLevel,
         api: ProcessingStorageBlockEntity.ProcessingApiInfo,
-        handlerBE: ProcessingHandlerBlockEntity,
-        perBatchInputs: List<Pair<String, Long>>,
+        handlerLevel: ServerLevel,
+        outputCards: List<CardSnapshot>,
         bulkOutputOverride: List<Pair<damien.nodeworks.script.RecipeIngredient, Long>>?,
         opId: Int,
-        /** The item each slot moves, the planner's substitutions or the recipe's own. */
-        inputs: List<damien.nodeworks.script.RecipeIngredient> = api.inputs,
-        /** Per slot, the recipe's own input key, which is what the handler's channel map
-         *  is bound to, so a substituted slot still routes to its authored channel. */
-        channelKeys: List<damien.nodeworks.script.BufferKey.Key> = inputs.map { it.bufferKey() },
     ): InvokeResult {
-        // The cpu and the handler may live on different networks (and even
-        // different dimensions when reached through a Broadcast / Receiver
-        // antenna pair). [level] is the cpu's level, used for [ProcessingJob]'s
-        // stale-recovery network discovery; everything that walks the
-        // handler's micro-network and its storage cards has to use the
-        // HANDLER's level instead.
-        val handlerLevel = handlerBE.level as? ServerLevel ?: return InvokeResult.Failed(
-            "handler block at ${handlerBE.blockPos} has no server level"
-        )
-
-        // Discover the FRONT (micro) network from the handler's front-face
-        // neighbor. The per-side BFS routes the walk into the micro
-        // side because the handler's own [adjacencyFaceAllowed] gates entry.
-        val frontPos = handlerBE.blockPos.relative(handlerBE.frontFace)
-        val microSnapshot = NetworkDiscovery.discoverNetwork(handlerLevel, frontPos)
-
-        // Output cards FIRST so a recipe with no destination fails fast,
-        // before we move any items.
-        val outputChannelFilter = ChannelFilter.Color(handlerBE.outputChannel)
-        val outputCards = NetworkStorageHelper.getStorageCards(microSnapshot)
-            .filter { outputChannelFilter.matches(it.channel) }
-        if (outputCards.isEmpty()) {
-            return InvokeResult.Failed(
-                "no output storage cards on micro-network with channel ${handlerBE.outputChannel.name.lowercase()}"
-            )
-        }
-
-        // Route inputs. Each slot is independently atomic; we accumulate
-        // successful moves so we can roll back if a later slot fails to route.
-        // Per-slot data is (itemId, batchCount) but we zip with api.inputs to
-        // recover the component-bearing ingredient stack for buffer keying
-        // and destination insert. Without that pairing, a recipe that wants
-        // Potion of Strength would route from the generic potion bucket and
-        // hand the handler bare uncraftable potions.
-        val rolledBack = mutableListOf<Moved>()
-        for ((idx, slotData) in perBatchInputs.withIndex()) {
-            val (itemId, batchCount) = slotData
-            if (batchCount <= 0L) continue
-            val ingredient = inputs.getOrNull(idx)
-            // Look up the channel by full variant key so a recipe that takes
-            // Strength + Fire Resistance potion inputs can route each to its
-            // own channel. Falls back to the itemId-only lookup for legacy
-            // recipes that don't have variant-bearing inputs.
-            val bufferKey = ingredient?.bufferKey() ?: damien.nodeworks.script.BufferKey.Key(itemId, "")
-            val channelKey = channelKeys.getOrNull(idx) ?: bufferKey
-            val color = handlerBE.getInputChannel(channelKey)
-            val moveOk = routeInputAtomic(
-                handlerLevel, microSnapshot, cpu, handlerBE,
-                itemId, ingredient, batchCount, ChannelFilter.Color(color),
-            )
-            if (moveOk) {
-                rolledBack += Moved(bufferKey, channelKey, batchCount)
-                continue
-            }
-            // Couldn't route this input. Unwind anything already moved so the
-            // buffer is bit-equal to its pre-invocation state, then retry.
-            unwindRoutedInputs(handlerLevel, microSnapshot, cpu, handlerBE, rolledBack)
-            return InvokeResult.Retry(
-                "input ${itemId} (channel ${color.name.lowercase()}) couldn't route to a free destination"
-            )
-        }
-
-        // All inputs routed. Set up the pull on output channel.
         val pending = CraftingHelper.PendingHandlerJob()
         if (api.serial) {
             CraftingHelper.addActiveSerialJob(api.name)
@@ -178,6 +100,128 @@ object BlockProcessingHandler {
         if (pending.isComplete) return InvokeResult.CompletedSync(pending)
         return InvokeResult.InProgress(pending, job)
     }
+
+    /** A chunked call's outcome and how many whole batches it actually sent. */
+    data class BatchInvoke(val result: InvokeResult, val batches: Long)
+
+    /**
+     * Send up to [maxBatches] whole batches in one handler call, a step of batches at a
+     * time with every input of a step sent before the next step starts. A machine that has
+     * room for some batches but not all of them gets as many complete sets as fit, instead
+     * of the first input's whole order and none of the rest. Each step is at most one stack
+     * of each input, and is checked by simulating all of its inputs together first, so two
+     * inputs that would fight over one machine slot are caught before anything moves.
+     * [inputs] carry one batch's count per slot. Returns [InvokeResult.Retry] with 0
+     * batches when not even one fits.
+     */
+    fun invokeBatches(
+        cpu: CraftingCoreBlockEntity,
+        level: ServerLevel,
+        api: ProcessingStorageBlockEntity.ProcessingApiInfo,
+        handlerBE: ProcessingHandlerBlockEntity,
+        maxBatches: Long,
+        opId: Int,
+        inputs: List<damien.nodeworks.script.RecipeIngredient>,
+        channelKeys: List<damien.nodeworks.script.BufferKey.Key>,
+    ): BatchInvoke {
+        val handlerLevel = handlerBE.level as? ServerLevel ?: return BatchInvoke(
+            InvokeResult.Failed("handler block at ${handlerBE.blockPos} has no server level"), 0L,
+        )
+        val microSnapshot = NetworkDiscovery.discoverNetwork(handlerLevel, handlerBE.blockPos.relative(handlerBE.frontFace))
+        val outputChannelFilter = ChannelFilter.Color(handlerBE.outputChannel)
+        val outputCards = NetworkStorageHelper.getStorageCards(microSnapshot)
+            .filter { outputChannelFilter.matches(it.channel) }
+        if (outputCards.isEmpty()) {
+            return BatchInvoke(InvokeResult.Failed(
+                "no output storage cards on micro-network with channel ${handlerBE.outputChannel.name.lowercase()}"
+            ), 0L)
+        }
+
+        val slots = inputs.mapIndexedNotNull { idx, ingr ->
+            if (ingr.count <= 0) return@mapIndexedNotNull null
+            val key = ingr.bufferKey()
+            val channelKey = channelKeys.getOrNull(idx) ?: key
+            val color = handlerBE.getInputChannel(channelKey)
+            StepSlot(
+                ingr, key, channelKey, color, ingr.count.toLong(),
+                inputCards(handlerLevel, microSnapshot, key.itemId, ingr, ChannelFilter.Color(color)),
+            )
+        }
+
+        // At most one stack of each input per step, so the joint simulate stays close to
+        // what the slot-by-slot real inserts do.
+        val oneStackStep = slots.minOfOrNull { (it.ingredient.stack.maxStackSize.toLong() / it.perBatch).coerceAtLeast(1L) } ?: 1L
+        var step = oneStackStep
+        var sent = 0L
+        var reason: String? = null
+        while (sent < maxBatches) {
+            val n = minOf(step, maxBatches - sent)
+            if (!stepFits(handlerLevel, slots, n)) {
+                if (n > 1L) { step = 1L; continue }
+                reason = "the machine has no room for another batch of '${api.name}'"
+                break
+            }
+            val moved = mutableListOf<Moved>()
+            var failed: StepSlot? = null
+            for (slot in slots) {
+                val count = slot.perBatch * n
+                if (routeInputAtomic(
+                        handlerLevel, microSnapshot, cpu, handlerBE,
+                        slot.key.itemId, slot.ingredient, count, ChannelFilter.Color(slot.color),
+                    )
+                ) {
+                    moved += Moved(slot.key, slot.channelKey, count)
+                } else {
+                    failed = slot
+                    break
+                }
+            }
+            if (failed != null) {
+                unwindRoutedInputs(handlerLevel, microSnapshot, cpu, handlerBE, moved)
+                reason = "input ${failed.key.itemId} (channel ${failed.color.name.lowercase()}) couldn't route to a free destination"
+                break
+            }
+            sent += n
+        }
+        if (sent <= 0L) {
+            return BatchInvoke(InvokeResult.Retry(reason ?: "the machine has no room for even one batch of '${api.name}'"), 0L)
+        }
+        val outputs = api.outputs.map { it to it.count.toLong() * sent }
+        return BatchInvoke(startJob(cpu, level, api, handlerLevel, outputCards, outputs, opId), sent)
+    }
+
+    private class StepSlot(
+        val ingredient: damien.nodeworks.script.RecipeIngredient,
+        val key: damien.nodeworks.script.BufferKey.Key,
+        val channelKey: damien.nodeworks.script.BufferKey.Key,
+        val color: net.minecraft.world.item.DyeColor,
+        val perBatch: Long,
+        val cards: List<CardSnapshot>,
+    )
+
+    /** Whether [batches] batches of every slot fit at once. Slots are placed in route order,
+     *  each over its cards in priority order, all inside one simulation, so inputs competing
+     *  for one machine slot see each other even through two cards on the same machine. A
+     *  card that can't join the simulation is asked on its own, which can read high, the
+     *  real route still refuses cleanly then. */
+    private fun stepFits(level: ServerLevel, slots: List<StepSlot>, batches: Long): Boolean =
+        PlatformServices.storage.simulateInserts { sim ->
+            for (slot in slots) {
+                var need = slot.perBatch * batches
+                if (need > Int.MAX_VALUE) return@simulateInserts false
+                for (card in slot.cards) {
+                    if (need <= 0L) break
+                    val dest = NetworkStorageHelper.getStorage(level, card) ?: continue
+                    val stack = slot.ingredient.stack.copyWithCount(need.toInt())
+                    val took = try {
+                        sim.insert(dest, stack) ?: simulateInsert(dest, stack, need)
+                    } catch (_: Exception) { 0L }
+                    need -= took.coerceIn(0L, need)
+                }
+                if (need > 0L) return@simulateInserts false
+            }
+            true
+        }
 
     /**
      * Atomic single-item route: pull [count] items of [itemId] from the CPU
@@ -364,7 +408,7 @@ object BlockProcessingHandler {
      *  cards have room for right now, 0 when not even one fits. Simulate only, nothing
      *  moves. Inputs sharing one machine slot are checked separately, so this can read
      *  high, in which case the real route still refuses cleanly. Without output cards it
-     *  returns [maxBatches] so [invoke] reports that before moving anything. */
+     *  returns [maxBatches] so [invokeBatches] reports that before moving anything. */
     fun fittingBatches(
         api: ProcessingStorageBlockEntity.ProcessingApiInfo,
         handlerBE: ProcessingHandlerBlockEntity,

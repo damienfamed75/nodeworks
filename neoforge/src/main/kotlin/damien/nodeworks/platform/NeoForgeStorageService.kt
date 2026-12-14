@@ -435,6 +435,19 @@ class NeoForgeStorageService : StorageService {
         return total
     }
 
+    /** One root transaction, never committed, for every insert of [block]. Each insert is
+     *  the single call [insertInto] makes, so the answer matches the real insert. */
+    override fun <T> simulateInserts(block: (InsertSimulation) -> T): T =
+        Transaction.openRoot().use { tx ->
+            block(InsertSimulation { dest, stack ->
+                val routed = (dest as? NeoForgeItemStorageHandle)?.routed ?: return@InsertSimulation null
+                if (stack.isEmpty) return@InsertSimulation 0L
+                val resource = ItemResource.of(stack)
+                if (routesInsert(routed)) routed.insert(resource, stack.count, tx).toLong()
+                else ResourceHandlerUtil.insertStacking(routed, resource, stack.count, tx).toLong()
+            })
+        }
+
     override fun simulateInsertItem(dest: ItemStorageHandle, item: net.minecraft.world.item.Item, maxCount: Long): Long {
         if (maxCount <= 0L) return 0L
         val capped = minOf(maxCount, Int.MAX_VALUE.toLong()).toInt()
