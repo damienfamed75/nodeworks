@@ -73,6 +73,7 @@ class InstructionStorageBlockEntity(
                 recipe, output, alias, i, subs, InstructionSet.getOutputStack(stack).componentsPatch,
                 ingredients = InstructionSet.getRecipeStacks(stack),
                 outputKnown = stack.has(damien.nodeworks.registry.ModDataComponents.INSTRUCTION_SET_OUTPUT),
+                metadataAny = InstructionSet.getMetadataAny(stack),
             ))
         }
         return result
@@ -136,6 +137,9 @@ class InstructionStorageBlockEntity(
         /** False for a card saved before its output stack was stored. [outputComponents]
          *  is then empty whatever the recipe really makes. */
         val outputKnown: Boolean = true,
+        /** "Metadata: Any": every ingredient matches any copy of its item in storage,
+         *  whatever data it carries, see [InstructionSet.getMetadataAny]. */
+        val metadataAny: Boolean = false,
     )
 
     // --- Connectable ---

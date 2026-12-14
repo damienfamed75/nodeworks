@@ -13,6 +13,7 @@ data class InstructionSetOpenData(
     /** The nine grid slots as stacks, so the client draws the variant the card holds. */
     val recipe: List<ItemStack>,
     val allowSubstitutions: Boolean = true,
+    val metadataAny: Boolean = false,
 ) {
     companion object {
         val STREAM_CODEC: StreamCodec<FriendlyByteBuf, InstructionSetOpenData> = object : StreamCodec<FriendlyByteBuf, InstructionSetOpenData> {
@@ -23,7 +24,8 @@ data class InstructionSetOpenData(
                 val slotIndex = buf.readVarInt()
                 val recipe = (0 until 9).map { ItemStack.OPTIONAL_STREAM_CODEC.decode(regBuf) }
                 val allowSubstitutions = buf.readBoolean()
-                return InstructionSetOpenData(nodePos, sideOrdinal, slotIndex, recipe, allowSubstitutions)
+                val metadataAny = buf.readBoolean()
+                return InstructionSetOpenData(nodePos, sideOrdinal, slotIndex, recipe, allowSubstitutions, metadataAny)
             }
 
             override fun encode(buf: FriendlyByteBuf, data: InstructionSetOpenData) {
@@ -35,6 +37,7 @@ data class InstructionSetOpenData(
                     ItemStack.OPTIONAL_STREAM_CODEC.encode(regBuf, data.recipe.getOrNull(i) ?: ItemStack.EMPTY)
                 }
                 buf.writeBoolean(data.allowSubstitutions)
+                buf.writeBoolean(data.metadataAny)
             }
         }
     }

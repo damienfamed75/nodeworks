@@ -30,6 +30,7 @@ class InstructionSetScreenHandler(
     private val recipeGrid: SimpleContainer,
     private val saveMode: SaveMode,
     initialSubstitutions: Boolean = true,
+    initialMetadataAny: Boolean = false,
 ) : AbstractContainerMenu(ModScreenHandlers.INSTRUCTION_SET, syncId) {
 
     private val resultContainer = SimpleContainer(1)
@@ -47,6 +48,13 @@ class InstructionSetScreenHandler(
      *  card alongside the original stack. */
     private val initialRecipe: List<ItemStack> = readGrid()
     private val initialSubstitutionsValue: Boolean = initialSubstitutions
+    private val initialMetadataAnyValue: Boolean = initialMetadataAny
+
+    /** Slot 0: "Metadata: Any" toggle (1 = any, 0 = exact). Server-synced like
+     *  [substitutionsData]. */
+    val metadataData: SimpleContainerData = SimpleContainerData(1).apply {
+        set(0, if (initialMetadataAny) 1 else 0)
+    }
 
     /** Slot 0: substitutions toggle (1 = on, 0 = off). Server-synced so the
      *  screen's icon reflects the current value without bespoke payloads. */
@@ -78,17 +86,17 @@ class InstructionSetScreenHandler(
         fun createHandheld(syncId: Int, playerInventory: Inventory, hand: InteractionHand, stack: ItemStack): InstructionSetScreenHandler {
             val recipe = InstructionSet.getRecipeStacks(stack)
             val subs = InstructionSet.getSubstitutions(stack)
-            return InstructionSetScreenHandler(syncId, playerInventory, recipeToGrid(recipe), SaveMode.Handheld(hand), subs)
+            return InstructionSetScreenHandler(syncId, playerInventory, recipeToGrid(recipe), SaveMode.Handheld(hand), subs, InstructionSet.getMetadataAny(stack))
         }
 
         fun createServer(syncId: Int, playerInventory: Inventory, nodePos: BlockPos, side: Direction, slotIndex: Int, stack: ItemStack): InstructionSetScreenHandler {
             val recipe = InstructionSet.getRecipeStacks(stack)
             val subs = InstructionSet.getSubstitutions(stack)
-            return InstructionSetScreenHandler(syncId, playerInventory, recipeToGrid(recipe), SaveMode.InNode(nodePos, side.ordinal, slotIndex), subs)
+            return InstructionSetScreenHandler(syncId, playerInventory, recipeToGrid(recipe), SaveMode.InNode(nodePos, side.ordinal, slotIndex), subs, InstructionSet.getMetadataAny(stack))
         }
 
         fun clientFactory(syncId: Int, playerInventory: Inventory, data: InstructionSetOpenData): InstructionSetScreenHandler {
-            return InstructionSetScreenHandler(syncId, playerInventory, recipeToGrid(data.recipe), SaveMode.ClientDummy, data.allowSubstitutions)
+            return InstructionSetScreenHandler(syncId, playerInventory, recipeToGrid(data.recipe), SaveMode.ClientDummy, data.allowSubstitutions, data.metadataAny)
         }
 
         /** True when both grids hold the same item and components in every slot. */
@@ -125,10 +133,13 @@ class InstructionSetScreenHandler(
         }
 
         addDataSlots(substitutionsData)
+        addDataSlots(metadataData)
         updateResult()
     }
 
     fun getSubstitutions(): Boolean = substitutionsData.get(0) != 0
+
+    fun getMetadataAny(): Boolean = metadataData.get(0) != 0
 
     private class GhostSlot(container: Container, index: Int, x: Int, y: Int) : Slot(container, index, x, y) {
         override fun mayPlace(stack: ItemStack): Boolean = true
@@ -243,6 +254,11 @@ class InstructionSetScreenHandler(
                 substitutionsData.set(0, if (getSubstitutions()) 0 else 1)
                 return true
             }
+            // 2 = toggle metadata exact/any (matches InstructionSetScreen.BTN_ID_TOGGLE_METADATA)
+            2 -> {
+                metadataData.set(0, if (getMetadataAny()) 0 else 1)
+                return true
+            }
         }
         return false
     }
@@ -287,13 +303,14 @@ class InstructionSetScreenHandler(
         // closes without changing anything. See [initialRecipe] for the bug
         // this guards against.
         val subs = getSubstitutions()
-        if (sameGrid(readGrid(), initialRecipe) && subs == initialSubstitutionsValue) {
+        val metadataAny = getMetadataAny()
+        if (sameGrid(readGrid(), initialRecipe) && subs == initialSubstitutionsValue && metadataAny == initialMetadataAnyValue) {
             backfillOutputStack(player)
             return
         }
         normaliseGrid()
         updateResult()
-        saveRecipe(player, readGrid(), subs)
+        saveRecipe(player, readGrid(), subs, metadataAny)
     }
 
     /** Give an older card its output stack on open. Only adds the component, and only
@@ -326,7 +343,7 @@ class InstructionSetScreenHandler(
         if (stack.isEmpty) ItemStack.EMPTY else stack.copyWithCount(1)
     }
 
-    private fun saveRecipe(player: Player, grid: List<ItemStack>, allowSubstitutions: Boolean) {
+    private fun saveRecipe(player: Player, grid: List<ItemStack>, allowSubstitutions: Boolean, metadataAny: Boolean) {
         val recipe = InstructionSet.idsOf(grid)
         val resultStack = resultContainer.getItem(0)
         val output = if (resultStack.isEmpty) "" else BuiltInRegistries.ITEM.getKey(resultStack.item)?.toString() ?: ""
@@ -347,13 +364,13 @@ class InstructionSetScreenHandler(
                     // it into the player's inventory.
                     if (stack.count > 1) {
                         val configured = stack.copyWithCount(1)
-                        InstructionSet.setRecipe(configured, recipe, output, outputCount, allowSubstitutions, resultStack, grid)
+                        InstructionSet.setRecipe(configured, recipe, output, outputCount, allowSubstitutions, resultStack, grid, metadataAny)
                         stack.shrink(1)
                         if (!player.inventory.add(configured)) {
                             player.drop(configured, false)
                         }
                     } else {
-                        InstructionSet.setRecipe(stack, recipe, output, outputCount, allowSubstitutions, resultStack, grid)
+                        InstructionSet.setRecipe(stack, recipe, output, outputCount, allowSubstitutions, resultStack, grid, metadataAny)
                     }
                 }
             }
@@ -364,7 +381,7 @@ class InstructionSetScreenHandler(
                 val globalSlot = side.ordinal * damien.nodeworks.block.entity.NodeBlockEntity.SLOTS_PER_SIDE + mode.slotIndex
                 val cardStack = nodeEntity.getItem(globalSlot)
                 if (cardStack.item is InstructionSet) {
-                    InstructionSet.setRecipe(cardStack, recipe, output, outputCount, allowSubstitutions, resultStack, grid)
+                    InstructionSet.setRecipe(cardStack, recipe, output, outputCount, allowSubstitutions, resultStack, grid, metadataAny)
                     nodeEntity.setChanged()
                 }
             }

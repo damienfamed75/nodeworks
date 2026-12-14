@@ -2170,6 +2170,20 @@ class ScriptEngine(
                     CraftingHelper.releaseCraftResult(cr)
                 }
 
+                /** The buffer bucket that holds the craft output. Normally the plain bucket, but a
+                 *  "Metadata: Any" craft can produce an output that keeps data from its ingredients,
+                 *  which lands in its own variant bucket. */
+                fun outputBucket(
+                    cpu: damien.nodeworks.block.entity.CraftingCoreBlockEntity,
+                    cr: CraftingHelper.CraftResult,
+                ): damien.nodeworks.script.BufferKey.Key {
+                    val plain = damien.nodeworks.script.BufferKey.Key(cr.outputItemId, "")
+                    if (cpu.getBufferCount(plain) >= cr.count) return plain
+                    return cpu.bufferState.contents().entries
+                        .filter { it.key.itemId == cr.outputItemId }
+                        .maxByOrNull { it.value.count }?.key ?: plain
+                }
+
                 /** Build the buffer-backed [ItemsHandle] passed to a `:connect` callback.
                  *  Items remain in the CPU buffer until the callback drains them via
                  *  `card:insert` / `network:insert`. After the callback returns, anything
@@ -2179,20 +2193,26 @@ class ScriptEngine(
                     val id = net.minecraft.resources.Identifier.tryParse(cr.outputItemId)
                     val item = if (id != null) net.minecraft.core.registries.BuiltInRegistries.ITEM.getValue(id) else null
                     val maxStack = item?.getDefaultMaxStackSize() ?: 64
+                    val bucket = outputBucket(cpu, cr)
+                    // A handle covers one kind of copy. If the output came out as several (an
+                    // Any craft keeping different data), it offers what that kind holds, so the
+                    // move succeeds, and the rest is dropped with the usual error afterwards.
+                    val handleCount = minOf(cr.count.toLong(), cpu.getBufferCount(bucket)).toInt()
                     return ItemsHandle.toLuaTable(
                         ItemsHandle(
                             itemId = cr.outputItemId,
                             itemName = cr.outputName,
-                            count = cr.count,
+                            count = handleCount,
                             maxStackSize = maxStack,
-                            hasData = false,
+                            hasData = !bucket.isPlain,
                             filter = cr.outputItemId,
                             sourceStorage = { null },
                             level = level,
-                            bufferSource = damien.nodeworks.script.BufferSource.ofItemId(cpu, cr.outputItemId, cr.count.toLong()),
+                            bufferSource = damien.nodeworks.script.BufferSource(cpu, bucket, handleCount.toLong()),
                         )
                     )
                 }
+
 
                 /** Post-callback cleanup: anything the user's handler didn't drain from
                  *  the CPU buffer is dropped at the CPU's position and an error is
@@ -2214,23 +2234,28 @@ class ScriptEngine(
                     }
                     val id = net.minecraft.resources.Identifier.tryParse(cr.outputItemId)
                     val item = if (id != null) net.minecraft.core.registries.BuiltInRegistries.ITEM.getValue(id) else null
-                    val template = cpu.getBufferTemplate(damien.nodeworks.script.BufferKey.Key(cr.outputItemId, ""))
                     if (item != null) {
                         val maxStack = item.getDefaultMaxStackSize().toLong()
-                        var stillRemaining = remaining
-                        while (stillRemaining > 0L) {
-                            val batch = minOf(stillRemaining, maxStack).toInt()
-                            val stack = template?.takeIf { it.item == item }?.copyWithCount(batch)
-                                ?: net.minecraft.world.item.ItemStack(item, batch)
-                            net.minecraft.world.Containers.dropItemStack(
-                                level,
-                                cpu.blockPos.x + 0.5,
-                                cpu.blockPos.y + 1.0,
-                                cpu.blockPos.z + 0.5,
-                                stack
-                            )
-                            cpu.removeFromBuffer(cr.outputItemId, batch.toLong())
-                            stillRemaining -= batch.toLong()
+                        // Drop every bucket of the output item with its own data, so a variant
+                        // copy is never dropped as a plain one while the original stays behind.
+                        for ((key, entry) in cpu.bufferState.contents()) {
+                            if (key.itemId != cr.outputItemId) continue
+                            val template = entry.template
+                            var stillRemaining = entry.count
+                            while (stillRemaining > 0L) {
+                                val batch = minOf(stillRemaining, maxStack).toInt()
+                                val stack = template.takeIf { it.item == item }?.copyWithCount(batch)
+                                    ?: net.minecraft.world.item.ItemStack(item, batch)
+                                net.minecraft.world.Containers.dropItemStack(
+                                    level,
+                                    cpu.blockPos.x + 0.5,
+                                    cpu.blockPos.y + 1.0,
+                                    cpu.blockPos.z + 0.5,
+                                    stack
+                                )
+                                cpu.removeFromBuffer(key, batch.toLong())
+                                stillRemaining -= batch.toLong()
+                            }
                         }
                     }
                     val displayName = cr.outputName.ifEmpty { cr.outputItemId }

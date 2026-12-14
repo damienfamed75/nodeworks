@@ -154,6 +154,13 @@ open class ProcessingHandlerBlockEntity(
     open fun channelKeyFor(ingr: damien.nodeworks.script.RecipeIngredient): damien.nodeworks.script.BufferKey.Key {
         val key = ingr.bufferKey()
         if (key in inputChannelsByKey) return key
+        // A set switched to "Metadata: Any" keys its inputs on the plain item, while the
+        // channel was bound on the copy it was authored with. When exactly one bound key
+        // shares the item, that binding still applies.
+        if (key.isPlain) {
+            val sameItem = inputChannelsByKey.keys.filter { it.itemId == key.itemId }
+            if (sameItem.size == 1) return sameItem[0]
+        }
         val tag = ingr.tag ?: return key
         return inputChannelsByKey.keys.firstOrNull { bound ->
             val item = net.minecraft.resources.Identifier.tryParse(bound.itemId)

@@ -46,6 +46,19 @@ the recipe accepts any item from the same tag as the pinned ingredient,
 so an oak plank slot will happily use birch, spruce, or anything else in
 `#minecraft:planks`. Turn it off to lock the recipe to exact item ids.
 
+Below it sits the **Metadata** toggle:
+
+- **Metadata: Exact** (the default, and how older Sets read): an ingredient
+  only takes copies whose data matches. A plain ingredient takes plain or worn
+  copies, so enchanted, renamed or otherwise changed items stay in storage.
+- **Metadata: Any**: an ingredient takes any copy of its item, whatever data it
+  carries. Use it when a mod puts data on every item, like stats on seeds. Data
+  the recipe itself needs, like a patterned banner, still has to match. Each
+  copy keeps its data: the recipe gets the real item, a result the recipe gives
+  data to keeps it, and a craft that fails hands every copy back unchanged. The
+  CPU takes plain copies first. Each kind of copy with different data uses one of
+  the CPU's buffer types, and the craft is checked against that before it starts.
+
 > **Tip:** JEI's **(+)** recipe-transfer button works on this GUI so you can pick any crafting
 > recipe in JEI and hit (+) to fill the grid in one step
 
@@ -76,9 +89,14 @@ Right-click to open. The GUI has:
 - **Serial toggle**: when on, the CPU won't run this recipe in parallel with
   itself.
 - **Substitutions toggle**: when on, an input filled from a tag recipe (its
-  slot cycles through the tag's members) accepts any item in that tag, and
-  every input accepts any component variant of its item. Off locks the recipe
+  slot cycles through the tag's members) accepts any item in that tag. Item
+  data (enchantments, names) is left to the Metadata toggle. Off locks the recipe
   to the exact items shown.
+- **Metadata toggle**: **Exact** (the default, and how older Sets read) matches
+  each input's data exactly. **Any** matches every input by item alone, whatever
+  data a copy carries, and hands the machine the real items. Worn copies are
+  never used. When the copies differ too much for one handler call to take each
+  input from a single kind, the CPU runs the recipe one batch per call.
 - **Clear All**: resets everything.
 
 Per-slot counts are adjusted by scrolling over a filled slot (scroll up +1,
