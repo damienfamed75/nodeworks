@@ -973,7 +973,11 @@ class CpuOpExecutor(private val cpu: CraftingCoreBlockEntity) : CraftScheduler.O
             }
             return scheduleHandlerWaitRetry(op, "no handler for '${apiMatch.api.name}'")
         }
-        val scheduler = handlerEngine.scheduler
+        // The job's polls run on the global scheduler, not the terminal's: they belong to
+        // the CPU, and a terminal that unloads or stops its script would otherwise drop
+        // them without a word, leaving the op waiting forever. Block-handler and resumed
+        // jobs poll there too, so contention checks see every job.
+        val scheduler = damien.nodeworks.script.ResumeScheduler.scheduler
 
         // An exclusive rule feeds one machine bank, so while another op has a job in it
         // this one steps aside, the same as a Multi-Processing Handler that is not parallel.
@@ -1551,14 +1555,8 @@ class CpuOpExecutor(private val cpu: CraftingCoreBlockEntity) : CraftScheduler.O
             serial = false
         )
         val resumeJob = ProcessingJob(syntheticApi, cpu, lvl, scheduler, pending, resumeOutputs, op.id)
-        val getters = info.pullTargets.mapIndexed { i, (pos, face) ->
-            // A target the handler limited to some slots stays limited to them.
-            val slots = info.pullSlots.getOrNull(i)
-            damien.nodeworks.script.CardHandle.StorageGetter {
-                if (slots != null) PlatformServices.storage.getSlottedStorage(targetLevel, pos, face)?.filteredBySlots(slots)
-                else PlatformServices.storage.getItemStorage(targetLevel, pos, face)
-            }
-        }
+        // A target the handler limited to some slots stays limited to them.
+        val getters = ProcessingJob.targetGetters(targetLevel, info.pullTargets, null, info.pullSlots)
         cpu.setCrafting(true, outputItemId.substringAfter(':').replace('_', ' '))
         resumeJob.startPoll(getters)
 

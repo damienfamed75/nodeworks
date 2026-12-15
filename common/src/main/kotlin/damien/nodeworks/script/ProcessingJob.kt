@@ -236,9 +236,17 @@ class ProcessingJob(
                 if (getters.isEmpty()) throw LuaError("job:pull() requires at least one card argument")
                 activeTargets = pullTargets.map { it.first.asLong() }.toSet()
                 pullSlots = if (targetSlots.all { it == null }) emptyList() else targetSlots
+                // The cards were checked as the handler got them. From here on read the
+                // machines straight from where they are, the way a resumed job does: the
+                // card handles look themselves up through the terminal's network, which
+                // finds nothing once the terminal's chunk unloads, and that would fail a
+                // craft whose CPU and machines are still running.
+                val pollGetters = if (pullTargets.size == getters.size && pullDimension != null)
+                    targetGetters(level, pullTargets, pullDimension, pullSlots)
+                else getters
 
                 // Try immediate extraction
-                if (tryExtract(getters)) {
+                if (tryExtract(pollGetters)) {
                     pendingResult.complete(true)
                     return LuaValue.TRUE
                 }
@@ -259,7 +267,7 @@ class ProcessingJob(
                 val timeoutTicks = if (api.timeout > 0) api.timeout.toLong() else 6000L
                 deadlineTick = scheduler.currentTick + timeoutTicks
                 val pending = SchedulerImpl.PendingJob(
-                    pollFn = { tryExtract(getters) },
+                    pollFn = { tryExtract(pollGetters) },
                     timeoutAt = scheduler.currentTick + timeoutTicks,
                     onComplete = { success -> pendingResult.complete(success) },
                     label = "pull:${api.name}",
@@ -396,15 +404,19 @@ class ProcessingJob(
         remaining.removeAll { it.amount <= 0L }
 
         if (remaining.isEmpty() || (!stale && borrowShortfall(::network))) {
-            cpu.completePendingOp()
-            cpu.clearOpResume(opId)
+            // A stale job's op id may belong to a newer plan by now (ids restart each
+            // plan), so its records are not this job's to clear.
+            if (!stale) {
+                cpu.completePendingOp()
+                cpu.clearOpResume(opId)
+            }
             // The craft is complete THIS tick (no latency added); the sweep only
             // collects what the machine finishes afterwards.
             if (!stale) spawnSweeper(getters)
             return true
         }
         // Update per-op resume info so a save mid-stream resumes with the right remaining count.
-        if (opId >= 0 && cpu.opResumeInfo[opId] != null) {
+        if (!stale && opId >= 0 && cpu.opResumeInfo[opId] != null) {
             val existing = cpu.opResumeInfo[opId]!!
             cpu.setOpResume(opId, resumeInfo(existing.pullTargets, existing.dimension, existing.pullSlots))
         }
@@ -649,5 +661,28 @@ class ProcessingJob(
         )
         scheduler.addPendingJob(pending)
         pulls.add(pending)
+    }
+
+    companion object {
+        /** Readers for the machines a job pulls from, looked up by where they are rather than
+         *  through a card handle, so they keep working whether or not the terminal that ran
+         *  the handler is loaded. [slots] limits a target to some slots by index, null or
+         *  missing for the whole inventory. A dimension that is gone reads as nothing. */
+        fun targetGetters(
+            level: ServerLevel,
+            targets: List<Pair<net.minecraft.core.BlockPos, net.minecraft.core.Direction>>,
+            dimension: net.minecraft.resources.ResourceKey<net.minecraft.world.level.Level>?,
+            slots: List<Set<Int>?>,
+        ): List<CardHandle.StorageGetter> = targets.mapIndexed { i, (pos, face) ->
+            val limit = slots.getOrNull(i)
+            CardHandle.StorageGetter {
+                val targetLevel = if (dimension == null) level else level.server.getLevel(dimension)
+                when {
+                    targetLevel == null -> null
+                    limit != null -> PlatformServices.storage.getSlottedStorage(targetLevel, pos, face)?.filteredBySlots(limit)
+                    else -> PlatformServices.storage.getItemStorage(targetLevel, pos, face)
+                }
+            }
+        }
     }
 }
