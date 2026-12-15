@@ -101,6 +101,8 @@ object CraftPlanner {
                         // variant; it also persists cleanly across reloads.
                         componentsPatch = node.componentsPatch,
                         exactVariant = node.exactVariant,
+                        metadataAny = node.metadataAny,
+                        metadataAnyWorn = node.metadataAnyWorn,
                     )
                     op.outputNodeId = node.nodeId
                     ops += op
@@ -149,6 +151,7 @@ object CraftPlanner {
                         outputCount = node.count.toLong(),
                         executions = node.count.toLong(),
                         recipeStacks = node.resolvedStacks ?: emptyList(),
+                        metadataAny = node.metadataAny,
                     )
                     op.outputNodeId = node.nodeId
                     ops += op
@@ -185,11 +188,17 @@ object CraftPlanner {
             terminalOpId = deliverId
         }
 
+        // Ops ready together run in list order, so "Metadata: Any" pulls go last: an Exact
+        // pull of the same item gets its plain copies first, and the Any pull, which can use
+        // any copy, takes what is left.
+        val (anyPulls, otherOps) = ops.partition { it is Operation.Pull && it.metadataAny }
+        val ordered = otherOps + anyPulls
+
         return PlanResult(
             plan = CraftPlan(
                 rootItemId = tree.itemId,
                 rootCount = tree.count.toLong(),
-                ops = ops,
+                ops = ordered,
                 terminalOpIds = setOf(terminalOpId),
                 omitDeliver = omitDeliver,
             ),

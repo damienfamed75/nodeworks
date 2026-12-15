@@ -299,12 +299,14 @@ object CraftingHelper {
 
         var bestInfeasibleReason: String? = null
         var feasibleButBusy = false
+        // The tree is the same for every CPU, walk it once and compare per CPU.
+        val analysis = CpuFeasibility.analyze(tree)
 
         for (cpuSnap in ordered) {
             val cpu = level.getBlockEntity(cpuSnap.pos) as? CraftingCoreBlockEntity ?: continue
             if (!cpu.isFormed) continue
 
-            val feasibility = CpuFeasibility.check(tree, cpu)
+            val feasibility = CpuFeasibility.check(analysis, cpu.bufferCapacity, cpu.bufferTypesCapacity)
             if (!feasibility.ok) {
                 if (bestInfeasibleReason == null) bestInfeasibleReason = feasibility.reason
                 continue

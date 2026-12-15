@@ -59,6 +59,7 @@ class ProcessingSet(properties: Properties) : Item(properties) {
                 timeout = getTimeout(stack),
                 fuzzy = isFuzzy(stack),
                 serial = isSerial(stack),
+                metadataAny = isMetadataAny(stack),
             ),
             ProcessingSetOpenData.STREAM_CODEC,
             { syncId, inv, p -> ProcessingSetScreenHandler.createHandheld(syncId, inv, hand, stack) }
@@ -84,8 +85,11 @@ class ProcessingSet(properties: Properties) : Item(properties) {
                     .withStyle(ChatFormatting.DARK_GRAY))
             }
         }
+        if (isMetadataAny(stack)) {
+            tooltip.accept(Component.literal("  Metadata: Any").withStyle(ChatFormatting.DARK_GRAY))
+        }
         if (isFuzzy(stack)) {
-            tooltip.accept(Component.literal("  Substitutions: any tag member or component variant")
+            tooltip.accept(Component.literal("  Substitutions: any tag member")
                 .withStyle(ChatFormatting.DARK_GRAY))
             val registries = context.registries()
             if (registries != null) {
@@ -154,6 +158,7 @@ class ProcessingSet(properties: Properties) : Item(properties) {
         private const val TIMEOUT_KEY = "timeout"
         private const val SERIAL_KEY = "serial"
         private const val FUZZY_KEY = "fuzzy"
+        private const val METADATA_ANY_KEY = "metadataAny"
         /** A set holds up to 27 inputs on a 3 wide by 9 tall grid and up to 9 outputs. Cards
          *  saved before the grid grew use positions 0 to 8 and 0 to 2 and load unchanged. */
         const val INPUT_COLS = 3
@@ -224,12 +229,22 @@ class ProcessingSet(properties: Properties) : Item(properties) {
         }
 
         /** True when the recipe accepts substitutions: any member of a tag input's
-         *  tag, and any component variant of every input. Shown as "Substitutions" in
+         *  tag. Shown as "Substitutions" in
          *  the editor, kept under the fuzzy key so existing recipe ids don't change.
          *  Default false = exact matching. */
         fun isFuzzy(stack: ItemStack): Boolean {
             val customData = stack.get(DataComponents.CUSTOM_DATA) ?: return false
             return customData.copyTag().getBooleanOr(FUZZY_KEY, false)
+        }
+
+        /** "Metadata: Any": every input matches by item alone, whatever data a copy
+         *  carries (seed stats, enchantments, names), and the CPU stores pulled copies
+         *  without it. Off ("Metadata: Exact") each input matches its data exactly.
+         *  Defaults to false, so sets saved before the setting existed stay exact. Not
+         *  part of the recipe id, the recipe is the same either way. */
+        fun isMetadataAny(stack: ItemStack): Boolean {
+            val customData = stack.get(DataComponents.CUSTOM_DATA) ?: return false
+            return customData.copyTag().getBooleanOr(METADATA_ANY_KEY, false)
         }
 
         /**
@@ -274,6 +289,7 @@ class ProcessingSet(properties: Properties) : Item(properties) {
             inputPositions: IntArray? = null,
             outputPositions: IntArray? = null,
             registryAccess: net.minecraft.core.HolderLookup.Provider,
+            metadataAny: Boolean = false,
         ) {
             val ops = RegistryOps.create(NbtOps.INSTANCE, registryAccess)
             val tag = CompoundTag()
@@ -285,6 +301,7 @@ class ProcessingSet(properties: Properties) : Item(properties) {
             tag.putInt(TIMEOUT_KEY, timeout)
             tag.putBoolean(SERIAL_KEY, serial)
             tag.putBoolean(FUZZY_KEY, fuzzy)
+            if (metadataAny) tag.putBoolean(METADATA_ANY_KEY, true)
             stack.set(DataComponents.CUSTOM_DATA, CustomData.of(tag))
         }
 

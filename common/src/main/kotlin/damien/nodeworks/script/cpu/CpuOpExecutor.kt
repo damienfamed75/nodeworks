@@ -72,6 +72,10 @@ class CpuOpExecutor(private val cpu: CraftingCoreBlockEntity) : CraftScheduler.O
          *  is 1 while [batches] still carries the true count. Scale
          *  bulk-output overrides by this, not [totalBatches]. */
         val batches: Long,
+        /** "Metadata: Any" inputs whose copies differ too much for one handler call to
+         *  take each input from a single kind: the op then runs one batch per call, like
+         *  a serial recipe, and each call picks kinds that cover it. */
+        val split: Boolean = false,
     )
 
     /** Cumulative handler retries per op, survives across [processState] entries being
@@ -444,42 +448,66 @@ class CpuOpExecutor(private val cpu: CraftingCoreBlockEntity) : CraftScheduler.O
         // both itemId AND hash. Without this filter a Strength Potion Pull
         // would pick up any first-found potion variant and the Process op's
         // feasibility check (which keys on the recipe's variant bucket) would
-        // fail. Plain Pulls (empty hash) fall back to the itemId-only filter.
+        // fail. Plain Pulls (empty hash) match by itemId, plain or worn copies only.
         val variantSensitive = op.componentsHash.isNotEmpty() || op.exactVariant
-        for (card in NetworkStorageHelper.getStorageCards(snapshot)) {
-            if (remaining <= 0L) break
-            val storage = NetworkStorageHelper.getStorage(lvl, card) ?: continue
-            val extractedStacks = if (variantSensitive) {
-                PlatformServices.storage.extractStacksByPredicate(storage, { stack ->
-                    val sid = BuiltInRegistries.ITEM.getKey(stack.item)?.toString()
-                    sid == op.itemId && damien.nodeworks.script.BufferKey.componentsHash(stack) == op.componentsHash
-                }, remaining)
-            } else {
-                PlatformServices.storage.extractItemStacksMatching(
-                    storage, { CardHandle.matchesFilter(it, op.itemId) }, remaining
-                )
-            }
-            for (stack in extractedStacks) {
-                if (stack.isEmpty) continue
-                val amount = stack.count.toLong()
-                // Read before the buffer takes the stack, an emptied stack reports nothing.
-                val pulledId = BuiltInRegistries.ITEM.getKey(stack.item)?.toString()
-                val pulledPatch = stack.componentsPatch
-                if (!cpu.addToBuffer(stack, amount)) {
-                    // Buffer refused, this shouldn't happen if feasibility passed,
-                    // but if it does, put the extracted back and fail cleanly.
-                    tryReturnToStorage(op.itemId, amount, lvl, snapshot)
-                    return CraftScheduler.OpResult.Failed(
-                        "Buffer refused $amount ${op.itemId} (full)"
-                    )
+        // "Metadata: Any" and plain Pulls walk storage twice, plain copies first, so a worn
+        // or data copy (each its own buffer type) is only taken when the plain ones run out.
+        val passes = if (op.metadataAny || !variantSensitive) 2 else 1
+        for (pass in 0 until passes) {
+            for (card in NetworkStorageHelper.getStorageCards(snapshot)) {
+                if (remaining <= 0L) break
+                val storage = NetworkStorageHelper.getStorage(lvl, card) ?: continue
+                val extractedStacks = if (op.metadataAny) {
+                    // Metadata: Any, any copy of the item whatever data it carries, kept as it
+                    // is so a craft that fails hands it back unchanged. The first pass takes plain
+                    // copies from every storage, they share one buffer type, and only the second
+                    // takes copies with data. A worn copy only when the consuming step can use wear.
+                    PlatformServices.storage.extractStacksByPredicate(storage, { stack ->
+                        BuiltInRegistries.ITEM.getKey(stack.item)?.toString() == op.itemId &&
+                            (op.metadataAnyWorn || !stack.isDamaged) &&
+                            (pass == 1 || stack.componentsPatch.size() == 0)
+                    }, remaining)
+                } else if (variantSensitive) {
+                    PlatformServices.storage.extractStacksByPredicate(storage, { stack ->
+                        val sid = BuiltInRegistries.ITEM.getKey(stack.item)?.toString()
+                        sid == op.itemId && damien.nodeworks.script.BufferKey.componentsHash(stack) == op.componentsHash
+                    }, remaining)
+                } else {
+                    // A plain Pull takes only plain or worn copies, the ones Execute can use.
+                    // An enchanted or renamed copy is the player's own and stays in storage.
+                    PlatformServices.storage.extractStacksByPredicate(storage, { stack ->
+                        damien.nodeworks.script.BufferKey.isPlainOrWorn(stack) &&
+                            (pass == 1 || stack.componentsPatch.size() == 0) &&
+                            BuiltInRegistries.ITEM.getKey(stack.item)?.toString()
+                                ?.let { CardHandle.matchesFilter(it, op.itemId) } == true
+                    }, remaining)
                 }
-                // The grid shows the pull at once instead of after the next poll.
-                if (pulledId != null) {
-                    val cache = cpu.scheduler.currentPlan?.let { cacheForPlan(lvl, it) }
-                    cache?.onExtracted(pulledId, !pulledPatch.isEmpty, amount, pulledPatch)
-                    cache?.onChannelDelta(card.channel, pulledId, pulledPatch, -amount)
+                for ((index, stack) in extractedStacks.withIndex()) {
+                    if (stack.isEmpty) continue
+                    val amount = stack.count.toLong()
+                    // Read before the buffer takes the stack, an emptied stack reports nothing.
+                    val pulledId = BuiltInRegistries.ITEM.getKey(stack.item)?.toString()
+                    val pulledPatch = stack.componentsPatch
+                    if (!cpu.addToBuffer(stack, amount)) {
+                        // Buffer refused, this shouldn't happen if feasibility passed,
+                        // but if it does, put this stack and every stack extracted with it
+                        // back, components and all, and fail cleanly.
+                        for (later in index until extractedStacks.size) {
+                            val rest = extractedStacks[later]
+                            if (!rest.isEmpty) tryReturnStackToStorage(rest, rest.count.toLong(), lvl, snapshot)
+                        }
+                        return CraftScheduler.OpResult.Failed(
+                            "Buffer refused $amount ${op.itemId} (full)"
+                        )
+                    }
+                    // The grid shows the pull at once instead of after the next poll.
+                    if (pulledId != null) {
+                        val cache = cpu.scheduler.currentPlan?.let { cacheForPlan(lvl, it) }
+                        cache?.onExtracted(pulledId, !pulledPatch.isEmpty, amount, pulledPatch)
+                        cache?.onChannelDelta(card.channel, pulledId, pulledPatch, -amount)
+                    }
+                    remaining -= amount
                 }
-                remaining -= amount
             }
         }
         return if (remaining == 0L) {
@@ -560,6 +588,7 @@ class CpuOpExecutor(private val cpu: CraftingCoreBlockEntity) : CraftScheduler.O
         // an empty answer is ever reused, and only for the exact same stacks, so skipping the
         // lookup can never invent a leftover or drop one the recipe would have given.
         var noLeftoversFor: List<ItemStack?>? = null
+        val anyDataFor = anyDataIngredients(op)
         try {
             var done = 0L
             while (done < executions) {
@@ -593,7 +622,8 @@ class CpuOpExecutor(private val cpu: CraftingCoreBlockEntity) : CraftScheduler.O
                         standby[slot] = takeIngredient(ing, allowWorn = false)?.first
                         continue
                     }
-                    val (stack, fresh) = takeIngredient(ing, allowWorn = true) ?: return underflow(ing)
+                    val (stack, fresh) = takeIngredient(ing, allowWorn = true, anyData = anyDataFor(ing.itemId))
+                        ?: return underflow(ing)
                     taken[slot] = stack
                     worn[slot] = !fresh
                 }
@@ -614,9 +644,34 @@ class CpuOpExecutor(private val cpu: CraftingCoreBlockEntity) : CraftScheduler.O
                     standby[i] = null
                 }
                 inStandby = null
-                val output = expected.copyWithCount(expected.getCount())
-                // Keeps the recipe's components, the bucket stays plain.
-                val landed = cpu.addCraftedToBuffer(expectedItemId, output, output.getCount().toLong())
+                // A copy with data in the grid ("Metadata: Any") can change the result, an
+                // upgrade that carries enchantments over, so the result is worked out from
+                // the real stacks. Plain grids keep the planned result.
+                val carriesData = taken.any { it != null && !damien.nodeworks.script.BufferKey.isPlainOrWorn(it) }
+                val actual = if (!carriesData) expected else try {
+                    // The recipe must accept the real stacks before it builds anything: some
+                    // recipes build happily from input they'd refuse, like a shield that
+                    // already has a pattern, and would overwrite its data.
+                    val realInput = CraftingInput.of(3, 3, taken.map { it?.copy() ?: ItemStack.EMPTY })
+                    if (!recipeHolder.value().matches(realInput, lvl)) ItemStack.EMPTY
+                    else recipeHolder.value().assemble(realInput)
+                } catch (e: Exception) {
+                    logger.warn("Craft of {} with item data threw: {}", expectedItemId, e.message)
+                    ItemStack.EMPTY
+                }
+                if (actual.isEmpty || actual.item !== expected.item) {
+                    inHand = null
+                    for (s in taken) if (s != null) keepLeftover(s)
+                    return CraftScheduler.OpResult.Failed(
+                        "Recipe for $expectedItemId did not accept an ingredient with its item data"
+                    )
+                }
+                val output = actual.copyWithCount(expected.getCount())
+                // A result the recipe gave its own data lands in that variant's bucket, a
+                // result like the planned one keeps the recipe's components in the plain bucket.
+                val landed = if (carriesData && !ItemStack.isSameItemSameComponents(actual, expected))
+                    cpu.addToBuffer(output, output.getCount().toLong())
+                else cpu.addCraftedToBuffer(expectedItemId, output, output.getCount().toLong())
                 inHand = null
                 if (!landed) {
                     for (s in taken) if (s != null) keepLeftover(s)
@@ -684,17 +739,50 @@ class CpuOpExecutor(private val cpu: CraftingCoreBlockEntity) : CraftScheduler.O
      *  copy that differs only by wear, so a worn crystal back in storage still crafts. A
      *  renamed or enchanted copy is never used up, and a slot kept with components takes
      *  that variant alone. */
-    private fun takeIngredient(slotKey: damien.nodeworks.script.BufferKey.Key, allowWorn: Boolean): Pair<ItemStack, Boolean>? {
+    private fun takeIngredient(
+        slotKey: damien.nodeworks.script.BufferKey.Key,
+        allowWorn: Boolean,
+        /** "Metadata: Any": any copy of the item, data and all, copies with data first. */
+        anyData: Boolean = false,
+    ): Pair<ItemStack, Boolean>? {
         val itemId = slotKey.itemId
+        fun takeData(): Pair<ItemStack, Boolean>? {
+            // Counted as fresh: the craft's real result is worked out from it below.
+            for ((key, entry) in cpu.bufferState.contents()) {
+                if (key.itemId != itemId || key.isPlain) continue
+                if (damien.nodeworks.script.BufferKey.isPlainOrWorn(entry.template.componentsPatch)) continue
+                takeOne(key, itemId)?.let { return it to true }
+            }
+            return null
+        }
+        // "Metadata: Any" uses copies with data first. Those were only pulled for Any steps,
+        // while the plain copies may be what an Exact step of the same craft is waiting on.
+        if (anyData && slotKey.isPlain) takeData()?.let { return it }
         takeOne(slotKey, itemId)?.let { return it to true }
-        if (!allowWorn || !slotKey.isPlain) return null
-        for ((key, entry) in cpu.bufferState.contents()) {
-            if (key.itemId != itemId || key.isPlain) continue
-            val patch = entry.template.componentsPatch
-            if (patch.size() == 0 || !patch.entrySet().all { it.key == net.minecraft.core.component.DataComponents.DAMAGE }) continue
-            takeOne(key, itemId)?.let { return it to false }
+        if (!slotKey.isPlain) return null
+        if (allowWorn) {
+            for ((key, entry) in cpu.bufferState.contents()) {
+                if (key.itemId != itemId || key.isPlain) continue
+                val patch = entry.template.componentsPatch
+                if (patch.size() == 0 || !damien.nodeworks.script.BufferKey.isPlainOrWorn(patch)) continue
+                takeOne(key, itemId)?.let { return it to false }
+            }
         }
         return null
+    }
+
+    /** Item ids an Execute may take in any copy, data and all: every ingredient of a
+     *  "Metadata: Any" Instruction Set, and any ingredient another step of this plan
+     *  crafts with "Metadata: Any", whose results keep the data their recipe gives them. */
+    private fun anyDataIngredients(op: Operation.Execute): (String) -> Boolean {
+        if (op.metadataAny) return { true }
+        val plan = cpu.scheduler.currentPlan ?: return { false }
+        val ids = HashSet<String>()
+        for (dep in op.dependsOn) {
+            val producer = plan.ops.firstOrNull { it.id == dep } as? Operation.Execute ?: continue
+            if (producer.metadataAny) ids += producer.outputItemId
+        }
+        return { it in ids }
     }
 
     /** One item out of [key]'s bucket as a real stack. Built before removing, so an item that
@@ -744,6 +832,22 @@ class CpuOpExecutor(private val cpu: CraftingCoreBlockEntity) : CraftScheduler.O
             )
         }
         val removed = cpu.removeFromBuffer(op.itemId, owed)
+        // A result a "Metadata: Any" recipe gave its own data sits in that variant's
+        // bucket. Whatever the plain bucket is short of comes from those, each with its
+        // own data, so the finished item reaches storage as it was made.
+        val variantSegments = ArrayList<Pair<ItemStack, Long>>()
+        var short = owed - removed
+        if (short > 0L) {
+            for ((key, entry) in cpu.bufferState.contents()) {
+                if (short <= 0L) break
+                if (key.itemId != op.itemId || key.isPlain) continue
+                val taken = cpu.removeFromBuffer(key, minOf(short, entry.count))
+                if (taken > 0L) {
+                    variantSegments += entry.template.copyWithCount(1) to taken
+                    short -= taken
+                }
+            }
+        }
         val id = Identifier.tryParse(op.itemId)
             ?: return CraftScheduler.OpResult.Failed("Bad item id: ${op.itemId}")
         val item = BuiltInRegistries.ITEM.getValue(id)
@@ -761,31 +865,35 @@ class CpuOpExecutor(private val cpu: CraftingCoreBlockEntity) : CraftScheduler.O
         val state = trickle?.takeIf { it.deliver === op }
         val sample = template?.takeIf { it.item == item }?.copyWithCount(1) ?: ItemStack(item)
         val ctx = MoveContext(lvl.gameTime, state?.let { resolveHome(it, lvl, snapshot, op.outputChannel, sample, lvl.gameTime) })
-        var remaining = removed
         var droppedCount = 0L
-        while (remaining > 0L) {
-            val batch = minOf(remaining, item.getDefaultMaxStackSize().toLong()).toInt()
-            val stack = template?.takeIf { it.item == item }?.copyWithCount(batch) ?: ItemStack(item, batch)
-            val inserted = insertToStorage(stack, lvl, snapshot, op.outputChannel, state, deliverCache, ctx)
-            if (inserted == 0) {
-                // Network storage refused, drop the batch on the ground so the finished
-                // items aren't destroyed, and track how many we had to drop. We still fail
-                // the op after the loop so the player gets a visible error (same flow as
-                // any other craft failure: onPlanFailed → cpu.lastFailureReason + chat).
-                // The CPU goes back to IDLE and can accept new crafts, so the failure is
-                // surfacing only, not locking the CPU.
-                logger.warn(
-                    "Deliver: network storage refused {}, dropping {} in-world at {}",
-                    op.itemId, batch, cpu.blockPos
-                )
-                val dropStack = stack.copy()
-                net.minecraft.world.Containers.dropItemStack(
-                    lvl, cpu.blockPos.x + 0.5, cpu.blockPos.y + 1.0, cpu.blockPos.z + 0.5, dropStack
-                )
-                droppedCount += batch.toLong()
-                remaining -= batch.toLong()
-            } else {
-                remaining -= inserted.toLong()
+        val plainTemplate = template?.takeIf { it.item == item } ?: ItemStack(item)
+        val segments = listOf(plainTemplate to removed) + variantSegments
+        for ((segTemplate, segCount) in segments) {
+            var remaining = segCount
+            while (remaining > 0L) {
+                val batch = minOf(remaining, item.getDefaultMaxStackSize().toLong()).toInt()
+                val stack = segTemplate.copyWithCount(batch)
+                val inserted = insertToStorage(stack, lvl, snapshot, op.outputChannel, state, deliverCache, ctx)
+                if (inserted == 0) {
+                    // Network storage refused, drop the batch on the ground so the finished
+                    // items aren't destroyed, and track how many we had to drop. We still fail
+                    // the op after the loop so the player gets a visible error (same flow as
+                    // any other craft failure: onPlanFailed → cpu.lastFailureReason + chat).
+                    // The CPU goes back to IDLE and can accept new crafts, so the failure is
+                    // surfacing only, not locking the CPU.
+                    logger.warn(
+                        "Deliver: network storage refused {}, dropping {} in-world at {}",
+                        op.itemId, batch, cpu.blockPos
+                    )
+                    val dropStack = stack.copy()
+                    net.minecraft.world.Containers.dropItemStack(
+                        lvl, cpu.blockPos.x + 0.5, cpu.blockPos.y + 1.0, cpu.blockPos.z + 0.5, dropStack
+                    )
+                    droppedCount += batch.toLong()
+                    remaining -= batch.toLong()
+                } else {
+                    remaining -= inserted.toLong()
+                }
             }
         }
         if (droppedCount > 0L) {
@@ -818,6 +926,62 @@ class CpuOpExecutor(private val cpu: CraftingCoreBlockEntity) : CraftScheduler.O
     ): List<damien.nodeworks.script.RecipeIngredient> =
         op.resolvedInputs?.takeIf { it.size == api.inputs.size } ?: api.inputs
 
+    /** The inputs one handler call moves, given how many each slot takes in that call.
+     *  A "Metadata: Any" recipe's slots are the kinds of copy in the buffer, data and
+     *  all, so the handler moves the real items. Null when the buffer can't cover a slot
+     *  from one kind. Every other recipe moves [effectiveInputs]. */
+    private fun dispatchInputs(
+        op: Operation.Process,
+        api: damien.nodeworks.block.entity.ProcessingStorageBlockEntity.ProcessingApiInfo,
+        demand: List<Long>,
+    ): List<damien.nodeworks.script.RecipeIngredient>? {
+        val inputs = effectiveInputs(op, api)
+        return if (api.metadataAny) pickInputKinds(inputs, demand) else inputs
+    }
+
+    /** For each slot, a kind of copy of its item the buffer holds enough of for [demand],
+     *  copies with data first, then the largest, plain last. Slots sharing an item share what the buffer holds.
+     *  The biggest slots pick first. If that greedy pass gets stuck, a short search tries
+     *  the other choices (a recipe has at most a handful of slots and kinds). Null when no
+     *  assignment covers every slot from a single kind. */
+    private fun pickInputKinds(
+        inputs: List<damien.nodeworks.script.RecipeIngredient>,
+        demand: List<Long>,
+    ): List<damien.nodeworks.script.RecipeIngredient>? {
+        val contents = cpu.bufferState.contents()
+        val used = HashMap<damien.nodeworks.script.BufferKey.Key, Long>()
+        fun needOf(idx: Int) = demand.getOrNull(idx) ?: inputs[idx].count.toLong()
+        fun free(key: damien.nodeworks.script.BufferKey.Key) = (contents[key]?.count ?: 0L) - (used[key] ?: 0L)
+        val order = inputs.indices.sortedByDescending { needOf(it) }
+        val choice = arrayOfNulls<damien.nodeworks.script.BufferKey.Key>(inputs.size)
+        var steps = 0
+        fun assign(pos: Int): Boolean {
+            if (pos == order.size) return true
+            if (++steps > 10_000) return false
+            val idx = order[pos]
+            val need = needOf(idx)
+            // Processing never takes a worn copy, a damaged tool stays the player's.
+            val options = contents.entries
+                .filter { (k, e) -> k.itemId == inputs[idx].itemId && !damien.nodeworks.script.BufferKey.isWorn(e.template.componentsPatch) }
+                .map { it.key }.filter { free(it) >= need }
+                // Copies with data first, plain last: the plain ones may be what an Exact
+                // step of the same craft needs.
+                .sortedWith(compareBy<damien.nodeworks.script.BufferKey.Key> { it.isPlain }.thenByDescending { free(it) })
+            for (key in options) {
+                used[key] = (used[key] ?: 0L) + need
+                choice[idx] = key
+                if (assign(pos + 1)) return true
+                used[key] = (used[key] ?: 0L) - need
+            }
+            return false
+        }
+        if (!assign(0)) return null
+        return inputs.mapIndexed { idx, ingr ->
+            val template = choice[idx]?.let { contents[it]?.template } ?: return null
+            ingr.copy(stack = template.copyWithCount(1))
+        }
+    }
+
     /** Resolve (or build + cache) the per-op [BatchProgress] for a processing
      *  recipe. Shared by the Lua handler path ([executeProcess]) and the
      *  block handler path ([executeBlockHandler]) so the buffer pre-check
@@ -845,7 +1009,18 @@ class CpuOpExecutor(private val cpu: CraftingCoreBlockEntity) : CraftScheduler.O
             val key = ingr.bufferKey()
             perKeyInputs[key] = (perKeyInputs[key] ?: 0L) + ingr.count.toLong()
         }
-        for ((key, amount) in perKeyInputs) {
+        if (apiMatch.api.metadataAny) {
+            // Any copy of the item counts, data and all.
+            val perItem = LinkedHashMap<String, Long>()
+            for ((key, amount) in perKeyInputs) perItem.merge(key.itemId, amount, Long::plus)
+            for ((itemId, amount) in perItem) {
+                if (cpu.getBufferCount(itemId) < amount) {
+                    return BatchSetup.Insufficient(
+                        "Process input missing: $itemId x$amount (buffer has ${cpu.getBufferCount(itemId)})"
+                    )
+                }
+            }
+        } else for ((key, amount) in perKeyInputs) {
             if (cpu.getBufferCount(key) < amount) {
                 return BatchSetup.Insufficient(
                     "Process input missing: ${key.itemId} x$amount (buffer has ${cpu.getBufferCount(key)})"
@@ -853,11 +1028,22 @@ class CpuOpExecutor(private val cpu: CraftingCoreBlockEntity) : CraftScheduler.O
             }
         }
         val batches = (outputTotal + outputPerBatch - 1) / outputPerBatch
-        val progress = if (apiMatch.api.serial) {
+        // "Metadata: Any" with copies too varied for one call per op: one batch per call.
+        // Judged on the batches still to run, so a chunk already done never tips the
+        // rest into one-batch calls.
+        val split = apiMatch.api.metadataAny && !apiMatch.api.serial && run {
+            val chunkNow = cpu.opChunkProgress[op.id]
+            val left = if (chunkNow != null) {
+                val l = (chunkNow.total - chunkNow.done).coerceAtLeast(1L)
+                if (chunkNow.fit > 0L) minOf(l, chunkNow.fit) else l
+            } else batches
+            pickInputKinds(inputs, inputs.map { it.count.toLong() * left }) == null
+        }
+        val progress = if (apiMatch.api.serial || split) {
             // Serial: one handler invocation per batch. Each invocation receives the
             // api's per-slot inputs exactly as declared (preserves order + duplicates).
             val perBatchInputs = inputs.map { it.itemId to it.count.toLong() }
-            BatchProgress(batches, 0L, perBatchInputs, outputItemId, outputPerBatch, batches)
+            BatchProgress(batches, 0L, perBatchInputs, outputItemId, outputPerBatch, batches, split = split)
         } else {
             // Parallel: one handler invocation handles the whole demand. Scale each
             // slot's declared count by the number of batches needed to satisfy the
@@ -982,6 +1168,13 @@ class CpuOpExecutor(private val cpu: CraftingCoreBlockEntity) : CraftScheduler.O
             return CraftScheduler.OpResult.InProgress
         }
 
+        // Picked before anything is registered, so a call the buffer can't cover leaves
+        // no serial job or pending state behind.
+        val callInputs = dispatchInputs(op, apiMatch.api, progress.perBatchInputs.map { it.second })
+            ?: return CraftScheduler.OpResult.Failed(
+                "Process input for ${op.processingApiName}: one handler call needs more identical copies of an input than the buffer holds"
+            )
+
         val pending = CraftingHelper.PendingHandlerJob()
         if (apiMatch.api.serial) {
             CraftingHelper.addActiveSerialJob(apiMatch.api.name)
@@ -993,7 +1186,7 @@ class CpuOpExecutor(private val cpu: CraftingCoreBlockEntity) : CraftScheduler.O
         // count, not [progress.totalBatches] which is 1 for parallel). Pairs
         // carry the components-bearing RecipeIngredient so tryExtract filters
         // the output card by variant.
-        val bulkOutputOverride: List<Pair<damien.nodeworks.script.RecipeIngredient, Long>>? = if (!apiMatch.api.serial) {
+        val bulkOutputOverride: List<Pair<damien.nodeworks.script.RecipeIngredient, Long>>? = if (!apiMatch.api.serial && !progress.split) {
             apiMatch.api.outputs.map { ingr ->
                 ingr to (ingr.count.toLong() * progress.batches)
             }
@@ -1029,7 +1222,7 @@ class CpuOpExecutor(private val cpu: CraftingCoreBlockEntity) : CraftScheduler.O
             // BufferSource keys on the variant's BufferKey (e.g. strength-
             // potion bucket, not the generic potion bucket). The display name
             // also picks up the variant's hover name (Potion of Strength).
-            val ingr = effectiveInputs(op, apiMatch.api).getOrNull(idx)
+            val ingr = callInputs.getOrNull(idx)
             val ingrStack = ingr?.stack ?: ItemStack(item)
             val bufferKey = ingr?.bufferKey() ?: damien.nodeworks.script.BufferKey.Key(itemId, "")
             val handle = ItemsHandle.toLuaTable(
@@ -1075,7 +1268,8 @@ class CpuOpExecutor(private val cpu: CraftingCoreBlockEntity) : CraftScheduler.O
         val perBatchInputMap = progress.perBatchInputs
             .groupBy { it.first }
             .mapValues { (_, pairs) -> pairs.sumOf { it.second } }
-        if (apiMatch.api.serial) {
+        // A split "Metadata: Any" op runs one batch per call, the way a serial one does.
+        if (apiMatch.api.serial || progress.split) {
             val result = invokeHandlerAndAnalyze(op, state, perBatchInputMap, apiMatch.api.name, apiMatch.api.outputsAsPairs)
             reserveWhileInFlight(exclusiveRule, op, state)
             // Outputs already waiting finish the batch on the spot, that is one batch, not the op.
@@ -1306,7 +1500,7 @@ class CpuOpExecutor(private val cpu: CraftingCoreBlockEntity) : CraftScheduler.O
         cpu.setCrafting(true, outputItemId.substringAfter(':').replace('_', ' '))
 
         // Serial runs one batch per call. Parallel runs chunks sized to what the machine takes.
-        val invokeResult = if (apiMatch.api.serial) {
+        val invokeResult = if (apiMatch.api.serial || progress.split) {
             BlockProcessingHandler.invoke(
                 cpu = cpu,
                 level = lvl,
@@ -1315,7 +1509,10 @@ class CpuOpExecutor(private val cpu: CraftingCoreBlockEntity) : CraftScheduler.O
                 perBatchInputs = progress.perBatchInputs,
                 bulkOutputOverride = null,
                 opId = op.id,
-                inputs = effectiveInputs(op, apiMatch.api),
+                inputs = dispatchInputs(op, apiMatch.api, progress.perBatchInputs.map { it.second })
+                    ?: return CraftScheduler.OpResult.Failed(
+                        "Process input for ${op.processingApiName}: one handler call needs more identical copies of an input than the buffer holds"
+                    ),
                 channelKeys = apiMatch.api.inputs.map { handlerBE.channelKeyFor(it) },
             )
         } else {
@@ -1387,19 +1584,26 @@ class CpuOpExecutor(private val cpu: CraftingCoreBlockEntity) : CraftScheduler.O
         val remaining = if (chunk.fit > 0L) minOf(left, chunk.fit) else left
         val inputs = effectiveInputs(op, apiMatch.api)
         val channelKeys = apiMatch.api.inputs.map { handlerBE.channelKeyFor(it) }
-        val batches = BlockProcessingHandler.fittingBatches(apiMatch.api, handlerBE, remaining, inputs, channelKeys)
+        // The probe checks the kinds of copy that will really move, data and all.
+        val probeInputs = if (apiMatch.api.metadataAny)
+            pickInputKinds(inputs, inputs.map { it.count.toLong() }) ?: inputs
+        else inputs
+        val batches = BlockProcessingHandler.fittingBatches(apiMatch.api, handlerBE, remaining, probeInputs, channelKeys)
         if (batches <= 0L) {
             return BlockProcessingHandler.InvokeResult.Retry("the machine has no room for even one batch of '${apiMatch.api.name}'")
         }
+        // "Metadata: Any" moves the kinds of copy in the buffer, data and all.
+        val callInputs = dispatchInputs(op, apiMatch.api, inputs.map { it.count.toLong() * batches })
+            ?: return BlockProcessingHandler.InvokeResult.Retry("the buffer can't cover '${apiMatch.api.name}' from one kind of each input")
         val result = BlockProcessingHandler.invoke(
             cpu = cpu,
             level = lvl,
             api = apiMatch.api,
             handlerBE = handlerBE,
-            perBatchInputs = inputs.map { it.itemId to it.count.toLong() * batches },
+            perBatchInputs = callInputs.map { it.itemId to it.count.toLong() * batches },
             bulkOutputOverride = apiMatch.api.outputs.map { it to it.count.toLong() * batches },
             opId = op.id,
-            inputs = inputs,
+            inputs = callInputs,
             channelKeys = channelKeys,
         )
         if (result is BlockProcessingHandler.InvokeResult.InProgress || result is BlockProcessingHandler.InvokeResult.CompletedSync) {
@@ -1774,32 +1978,6 @@ class CpuOpExecutor(private val cpu: CraftingCoreBlockEntity) : CraftScheduler.O
             val stack = template.copyWithCount(batch)
             val inserted = NetworkStorageHelper.insertItemStack(lvl, snapshot, stack, null)
             if (inserted == 0) {
-                net.minecraft.world.Containers.dropItemStack(
-                    lvl,
-                    cpu.blockPos.x + 0.5, cpu.blockPos.y + 1.0, cpu.blockPos.z + 0.5, stack
-                )
-                remaining -= batch.toLong()
-            } else {
-                remaining -= inserted.toLong()
-            }
-        }
-    }
-
-    private fun tryReturnToStorage(
-        itemId: String,
-        count: Long,
-        lvl: ServerLevel,
-        snapshot: damien.nodeworks.network.NetworkSnapshot
-    ) {
-        val id = Identifier.tryParse(itemId) ?: return
-        val item = BuiltInRegistries.ITEM.getValue(id) ?: return
-        var remaining = count
-        while (remaining > 0L) {
-            val batch = minOf(remaining, item.getDefaultMaxStackSize().toLong()).toInt()
-            val stack = ItemStack(item, batch)
-            val inserted = NetworkStorageHelper.insertItemStack(lvl, snapshot, stack, null)
-            if (inserted == 0) {
-                // Drop as item entity, better than deleting
                 net.minecraft.world.Containers.dropItemStack(
                     lvl,
                     cpu.blockPos.x + 0.5, cpu.blockPos.y + 1.0, cpu.blockPos.z + 0.5, stack

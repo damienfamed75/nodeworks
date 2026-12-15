@@ -64,7 +64,13 @@ class ProcessingStorageBlockEntity(
         for (i in 0 until TOTAL_SLOTS) {
             val stack = items[i]
             if (stack.isEmpty || stack.item !is ProcessingSet) continue
-            val inputs = ProcessingSet.getInputs(stack, registries)
+            val metadataAny = ProcessingSet.isMetadataAny(stack)
+            // Metadata: Any keys every input on its plain item, so the planner counts any
+            // copy. The CPU pulls copies with their data and the handler gets the real ones.
+            val inputs = ProcessingSet.getInputs(stack, registries).let { list ->
+                if (!metadataAny) list
+                else list.map { if (it.stack.componentsPatch.size() == 0) it else it.copy(stack = ItemStack(it.stack.item)) }
+            }
             val outputs = ProcessingSet.getOutputs(stack, registries)
             val timeout = ProcessingSet.getTimeout(stack)
             val serial = ProcessingSet.isSerial(stack)
@@ -72,7 +78,7 @@ class ProcessingStorageBlockEntity(
             // A set with no guaranteed output can't be counted on, so it isn't a recipe.
             if (outputs.none { !it.optional }) continue
             val name = ProcessingSet.computeRecipeId(stack, registries)
-            result.add(ProcessingApiInfo(name, inputs, outputs, timeout, serial, fuzzy))
+            result.add(ProcessingApiInfo(name, inputs, outputs, timeout, serial, fuzzy, metadataAny))
         }
         return result
     }
@@ -126,6 +132,9 @@ class ProcessingStorageBlockEntity(
         val timeout: Int,
         val serial: Boolean = false,
         val fuzzy: Boolean = false,
+        /** "Metadata: Any": [inputs] are already plain, and each matches any copy of its
+         *  item in storage whatever data it carries. */
+        val metadataAny: Boolean = false,
         /** Optional pre-computed `(itemId, count)` projections. Non-null only
          *  for fixtures built via [fromPairs] (unit tests, which can't touch
          *  [net.minecraft.core.registries.BuiltInRegistries] at runtime).

@@ -219,11 +219,12 @@ object NeoForgeTerminalPackets {
             if (cardStack.item !is InstructionSet) return@enqueueWork
             val recipe = InstructionSet.getRecipeStacks(cardStack)
             val subs = InstructionSet.getSubstitutions(cardStack)
+            val metadataAny = InstructionSet.getMetadataAny(cardStack)
 
             PlatformServices.menu.openExtendedMenu(
                 serverPlayer,
                 Component.translatable("container.nodeworks.instruction_set"),
-                InstructionSetOpenData(payload.nodePos, payload.sideOrdinal, payload.slotIndex, recipe, subs),
+                InstructionSetOpenData(payload.nodePos, payload.sideOrdinal, payload.slotIndex, recipe, subs, metadataAny),
                 InstructionSetOpenData.STREAM_CODEC
             ) { syncId, inv, p ->
                 InstructionSetScreenHandler.createServer(syncId, inv, payload.nodePos, side, payload.slotIndex, cardStack)

@@ -218,6 +218,9 @@ object BlockProcessingHandler {
         val cards = inputCards(level, snapshot, itemId, ingredient, channel)
         if (cards.isEmpty()) return false
 
+        // The stack as it will really move, data included, so a slot already holding
+        // copies with the same data counts as room.
+        val probeStack = ingredient?.stack?.takeIf { !it.isEmpty && it.item == item } ?: ItemStack(item)
         // Capacity probe in priority order. Sum simulateInsertItem across
         // qualifying cards until either count is satisfied or we exhaust
         // the list. The simulate primitive is item-only (no components),
@@ -228,7 +231,7 @@ object BlockProcessingHandler {
             if (capacity >= count) break
             val dest = NetworkStorageHelper.getStorage(level, card) ?: continue
             capacity += try {
-                PlatformServices.storage.simulateInsertItem(dest, item, count - capacity)
+                simulateInsert(dest, probeStack, count - capacity)
             } catch (_: Exception) { 0L }
         }
         if (capacity < count) return false
@@ -273,7 +276,7 @@ object BlockProcessingHandler {
             if (remaining <= 0L) break
             val dest = NetworkStorageHelper.getStorage(level, card) ?: continue
             var sim = try {
-                PlatformServices.storage.simulateInsertItem(dest, item, remaining)
+                simulateInsert(dest, variantStack, remaining)
             } catch (_: Exception) { 0L }
             if (sim <= 0L) continue
             // Drain this card's full simulated capacity before moving on, so
@@ -328,6 +331,14 @@ object BlockProcessingHandler {
             return false
         }
         return true
+    }
+
+    /** How many of [stack]'s item, its data included, [dest] would take, up to [count]. */
+    private fun simulateInsert(dest: damien.nodeworks.platform.ItemStorageHandle, stack: ItemStack, count: Long): Long {
+        if (count <= 0L) return 0L
+        return PlatformServices.storage.simulateInsertStack(
+            dest, stack.copyWithCount(minOf(count, Int.MAX_VALUE.toLong()).toInt()),
+        )
     }
 
     /** Cards on [channel] whose filter accepts this input, in priority order. Shared by
@@ -387,7 +398,7 @@ object BlockProcessingHandler {
                 if (capacity >= need) break
                 val dest = NetworkStorageHelper.getStorage(handlerLevel, card) ?: continue
                 capacity += try {
-                    PlatformServices.storage.simulateInsertItem(dest, item, need - capacity)
+                    simulateInsert(dest, ingr.stack, need - capacity)
                 } catch (_: Exception) { 0L }
             }
             best = minOf(best, capacity / count)

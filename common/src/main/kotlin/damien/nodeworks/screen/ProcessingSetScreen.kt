@@ -104,10 +104,14 @@ class ProcessingSetScreen(
         private const val FUZZY_BTN_SIZE = 14
         private const val FUZZY_BTN_X = CLEAR_BTN_X
         private const val FUZZY_ICON_SIZE = 9
+        // The metadata toggle sits between them, Exact or Any.
+        private const val META_BTN_SIZE = 14
+        private const val META_BTN_X = CLEAR_BTN_X
         private const val BTN_PAIR_GAP = 2
-        private const val BTN_PAIR_H = FUZZY_BTN_SIZE + BTN_PAIR_GAP + CLEAR_BTN_SIZE
+        private const val BTN_PAIR_H = FUZZY_BTN_SIZE + BTN_PAIR_GAP + META_BTN_SIZE + BTN_PAIR_GAP + CLEAR_BTN_SIZE
         private const val FUZZY_BTN_Y = INPUT_SECTION_Y + (INPUT_SECTION_H - BTN_PAIR_H) / 2
-        private const val CLEAR_BTN_Y = FUZZY_BTN_Y + FUZZY_BTN_SIZE + BTN_PAIR_GAP
+        private const val META_BTN_Y = FUZZY_BTN_Y + FUZZY_BTN_SIZE + BTN_PAIR_GAP
+        private const val CLEAR_BTN_Y = META_BTN_Y + META_BTN_SIZE + BTN_PAIR_GAP
 
         private val BG_TEXTURE = net.minecraft.resources.Identifier.fromNamespaceAndPath(
             "nodeworks", "textures/gui/processing_set_bg.png"
@@ -249,6 +253,36 @@ class ProcessingSetScreen(
             5, 5, WHITE)
         if (clearHover) queueTooltip(mouseX, mouseY, "Clear slots")
 
+        // Metadata toggle, same icons and wording as the Instruction Set editor.
+        val metaX = x + META_BTN_X
+        val metaY = y + META_BTN_Y
+        val metaDrawW = META_BTN_SIZE - 1
+        val metaDrawH = META_BTN_SIZE - 1
+        val metaHover = mouseX in metaX until metaX + META_BTN_SIZE && mouseY in metaY until metaY + META_BTN_SIZE
+        (if (metaHover) NineSlice.BUTTON_HOVER else NineSlice.BUTTON).draw(graphics, metaX, metaY, metaDrawW, metaDrawH)
+        val metaIcon = if (menu.metadataAny) Icons.FILTER_ANY_NBT else Icons.FILTER_NBT
+        metaIcon.drawTopLeft(
+            graphics,
+            metaX + (metaDrawW - FUZZY_ICON_SIZE) / 2,
+            metaY + (metaDrawH - FUZZY_ICON_SIZE) / 2,
+            FUZZY_ICON_SIZE, FUZZY_ICON_SIZE,
+        )
+        if (metaHover) {
+            if (menu.metadataAny) queueTooltip(
+                mouseX, mouseY,
+                "Metadata: Any",
+                "Inputs match by item only, whatever",
+                "data they carry (stats, enchantments, names).",
+                "Each copy keeps its data.",
+                "Click to toggle.",
+            ) else queueTooltip(
+                mouseX, mouseY,
+                "Metadata: Exact",
+                "Inputs must match their data exactly.",
+                "Click to toggle.",
+            )
+        }
+
         // Substitutions toggle, same icons as the Instruction Set editor.
         val fuzzyX = x + FUZZY_BTN_X
         val fuzzyY = y + FUZZY_BTN_Y
@@ -266,8 +300,7 @@ class ProcessingSetScreen(
         if (fuzzyHover) {
             val lines = mutableListOf(
                 "Substitutions: ${if (menu.fuzzy) "On" else "Off"}",
-                "Tag inputs accept any item in their tag,",
-                "other inputs accept any component variant.",
+                "Tag inputs accept any item in their tag.",
                 "JEI's (+) sets a tag on inputs that show several items.",
             )
             for (i in 0 until ProcessingSetScreenHandler.INPUT_SLOTS) {
@@ -474,6 +507,17 @@ class ProcessingSetScreen(
             menu.fuzzy = !menu.fuzzy
             PlatformServices.clientNetworking.sendToServer(
                 SetProcessingApiDataPayload(menu.containerId, "fuzzy", 0, if (menu.fuzzy) 1 else 0)
+            )
+            return true
+        }
+
+        // Metadata toggle (between substitutions and clear).
+        val metaX = leftPos + META_BTN_X
+        val metaY = topPos + META_BTN_Y
+        if (mx in metaX until metaX + META_BTN_SIZE && my in metaY until metaY + META_BTN_SIZE) {
+            menu.metadataAny = !menu.metadataAny
+            PlatformServices.clientNetworking.sendToServer(
+                SetProcessingApiDataPayload(menu.containerId, "metadataAny", 0, if (menu.metadataAny) 1 else 0)
             )
             return true
         }

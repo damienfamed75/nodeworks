@@ -133,6 +133,22 @@ object BufferKey {
 
     fun componentsHash(stack: ItemStack): String = componentsHash(stack.componentsPatch)
 
+    /** True when a crafting-grid step may use a stack of this patch for a plain ingredient:
+     *  the plain item, or one that is only worn. Anything else, an enchanted, renamed or
+     *  otherwise changed copy, is the player's own item and is left alone, the same rule
+     *  the CPU's Execute step uses when it takes ingredients from the buffer. */
+    fun isPlainOrWorn(patch: net.minecraft.core.component.DataComponentPatch): Boolean =
+        patch.size() == 0 || patch.entrySet().all { it.key == net.minecraft.core.component.DataComponents.DAMAGE }
+
+    fun isPlainOrWorn(stack: ItemStack): Boolean = isPlainOrWorn(stack.componentsPatch)
+
+    /** True when the patch gives the item wear (a damage value above zero). */
+    fun isWorn(patch: net.minecraft.core.component.DataComponentPatch): Boolean =
+        patch.entrySet().any { e ->
+            e.key == net.minecraft.core.component.DataComponents.DAMAGE &&
+                ((e.value.orElse(null) as? Int) ?: 0) > 0
+        }
+
     private fun hashOf(patch: net.minecraft.core.component.DataComponentPatch): String {
         val javaHash = patch.hashCode()
         val now = nowSeconds()

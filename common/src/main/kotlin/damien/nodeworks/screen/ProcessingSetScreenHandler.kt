@@ -50,6 +50,8 @@ class ProcessingSetScreenHandler(
     var cardName: String = ""
     var serial: Boolean = false
     var fuzzy: Boolean = false
+    /** "Metadata: Any", see [ProcessingSet.isMetadataAny]. */
+    var metadataAny: Boolean = false
 
     /** Tag each input cell accepts any member of while [fuzzy] is on, null for exact. Set
      *  from a JEI transfer, cleared whenever the cell's item changes. By backing index. */
@@ -164,6 +166,7 @@ class ProcessingSetScreenHandler(
                 it.cardName = ProcessingSet.getCardName(stack)
                 it.serial = ProcessingSet.isSerial(stack)
                 it.fuzzy = ProcessingSet.isFuzzy(stack)
+                it.metadataAny = ProcessingSet.isMetadataAny(stack)
                 for ((i, ingr) in inputs.withIndex()) {
                     val slot = inputSlots.getOrElse(i) { i }
                     if (slot in 0 until INPUT_SLOTS) it.inputTags[slot] = ingr.tag
@@ -207,6 +210,7 @@ class ProcessingSetScreenHandler(
                 it.cardName = openData.name
                 it.serial = openData.serial
                 it.fuzzy = openData.fuzzy
+                it.metadataAny = openData.metadataAny
                 for ((i, ingr) in openData.inputs.withIndex()) {
                     val slot = openData.inputSlots.getOrElse(i) { i }
                     if (slot in 0 until INPUT_SLOTS) it.inputTags[slot] = ingr.tag
@@ -513,6 +517,7 @@ class ProcessingSetScreenHandler(
                             inputPositions = inputSlots.toIntArray(),
                             outputPositions = outputSlots.toIntArray(),
                             registryAccess = registryAccess,
+                            metadataAny = metadataAny,
                         )
                         stack.shrink(1)
                         if (!player.inventory.add(configured)) {
@@ -526,6 +531,7 @@ class ProcessingSetScreenHandler(
                             inputPositions = inputSlots.toIntArray(),
                             outputPositions = outputSlots.toIntArray(),
                             registryAccess = registryAccess,
+                            metadataAny = metadataAny,
                         )
                     }
                 }
