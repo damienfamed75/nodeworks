@@ -427,7 +427,20 @@ class CraftingCoreBlockEntity(
      *  as the machine takes at once. [inFlight] batches are in the machine. [fit] is the chunk
      *  size a Lua handler tries next, 0 to try everything left. Saved so a reload mid-request
      *  carries on with the remaining chunks. */
-    data class ChunkProgress(val total: Long, val done: Long, val inFlight: Long, val fit: Long = 0L)
+    data class ChunkProgress(val total: Long, val done: Long, val inFlight: Long, val fit: Long = 0L) {
+        /** Batches not yet done, at least one while the record exists. */
+        val left: Long get() = (total - done).coerceAtLeast(1L)
+
+        /** Batches the next parallel call tries: what is left, capped by [fit] when set. */
+        val nextChunk: Long get() = if (fit > 0L) minOf(left, fit) else left
+
+        /** The record once the [inFlight] batches are counted as done, or null when that
+         *  finishes the op. */
+        fun finishInFlight(): ChunkProgress? {
+            val doneNow = done + inFlight
+            return if (doneNow >= total) null else copy(done = doneNow, inFlight = 0L)
+        }
+    }
 
     /** Keyed by Operation.id. Persisted across save/load. */
     val opChunkProgress: MutableMap<Int, ChunkProgress> = mutableMapOf()

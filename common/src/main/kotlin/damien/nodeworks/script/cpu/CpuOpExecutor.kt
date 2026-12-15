@@ -862,7 +862,7 @@ class CpuOpExecutor(private val cpu: CraftingCoreBlockEntity) : CraftScheduler.O
             val chunk = cpu.opChunkProgress[op.id]
                 ?: damien.nodeworks.block.entity.CraftingCoreBlockEntity.ChunkProgress(batches, 0L, 0L)
                     .also { cpu.setChunkProgress(op.id, it) }
-            val left = (chunk.total - chunk.done).coerceAtLeast(1L)
+            val left = chunk.left
             BatchProgress(left, 0L, perBatchInputs, outputItemId, outputPerBatch, left)
         } else {
             // Parallel: one handler invocation handles the whole demand. Scale each
@@ -870,10 +870,7 @@ class CpuOpExecutor(private val cpu: CraftingCoreBlockEntity) : CraftScheduler.O
             // total output, preserving slot order + duplicates. Once the op runs in chunks,
             // only the next chunk is scaled.
             val chunk = cpu.opChunkProgress[op.id]
-            val batchesLeft = if (chunk != null) {
-                val left = (chunk.total - chunk.done).coerceAtLeast(1L)
-                if (chunk.fit > 0L) minOf(left, chunk.fit) else left
-            } else batches
+            val batchesLeft = chunk?.nextChunk ?: batches
             val perBatchInputs = inputs.map { it.itemId to (it.count.toLong() * batchesLeft) }
             BatchProgress(
                 totalBatches = 1L,
@@ -1406,8 +1403,7 @@ class CpuOpExecutor(private val cpu: CraftingCoreBlockEntity) : CraftScheduler.O
     ): BlockProcessingHandler.InvokeResult {
         val chunk = cpu.opChunkProgress[op.id]
             ?: damien.nodeworks.block.entity.CraftingCoreBlockEntity.ChunkProgress(progress.batches, 0L, 0L)
-        val left = (chunk.total - chunk.done).coerceAtLeast(1L)
-        val remaining = if (chunk.fit > 0L) minOf(left, chunk.fit) else left
+        val remaining = chunk.nextChunk
         val inputs = effectiveInputs(op, apiMatch.api)
         val channelKeys = apiMatch.api.inputs.map { handlerBE.channelKeyFor(it) }
         // The probe is an upper bound, it checks each input on its own. The call itself
@@ -1444,12 +1440,12 @@ class CpuOpExecutor(private val cpu: CraftingCoreBlockEntity) : CraftScheduler.O
     private fun finishBatch(op: Operation.Process, progress: BatchProgress?): Boolean {
         val chunk = cpu.opChunkProgress[op.id]
         if (chunk != null && chunk.inFlight > 0L) {
-            val done = chunk.done + chunk.inFlight
-            if (done >= chunk.total) {
+            val next = chunk.finishInFlight()
+            if (next == null) {
                 cpu.clearChunkProgress(op.id)
                 return true
             }
-            cpu.setChunkProgress(op.id, chunk.copy(done = done, inFlight = 0L))
+            cpu.setChunkProgress(op.id, next)
             processBatchProgress.remove(op.id)
             processRetries.remove(op.id)
             return false
@@ -1564,7 +1560,9 @@ class CpuOpExecutor(private val cpu: CraftingCoreBlockEntity) : CraftScheduler.O
                 if (cpu.opChunkProgress[op.id] != null) {
                     if (!finishBatch(op, processBatchProgress[op.id])) return CraftScheduler.OpResult.InProgress
                 }
-                processBatchProgress[op.id]?.let { it.batchesDone = it.totalBatches }
+                // Done: drop the op's progress so it no longer shows as active.
+                processRetries.remove(op.id)
+                processBatchProgress.remove(op.id)
                 CraftScheduler.OpResult.Completed
             } else {
                 CraftScheduler.OpResult.Failed("Resume polling failed: ${info.processingApiName}")
