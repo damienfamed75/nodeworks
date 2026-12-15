@@ -857,7 +857,13 @@ class CpuOpExecutor(private val cpu: CraftingCoreBlockEntity) : CraftScheduler.O
             // Serial: one handler invocation per batch. Each invocation receives the
             // api's per-slot inputs exactly as declared (preserves order + duplicates).
             val perBatchInputs = inputs.map { it.itemId to it.count.toLong() }
-            BatchProgress(batches, 0L, perBatchInputs, outputItemId, outputPerBatch, batches)
+            // Progress lives in the saved chunk record, one batch in flight per call, so a
+            // reload carries on with the batches left.
+            val chunk = cpu.opChunkProgress[op.id]
+                ?: damien.nodeworks.block.entity.CraftingCoreBlockEntity.ChunkProgress(batches, 0L, 0L)
+                    .also { cpu.setChunkProgress(op.id, it) }
+            val left = (chunk.total - chunk.done).coerceAtLeast(1L)
+            BatchProgress(left, 0L, perBatchInputs, outputItemId, outputPerBatch, left)
         } else {
             // Parallel: one handler invocation handles the whole demand. Scale each
             // slot's declared count by the number of batches needed to satisfy the
@@ -919,6 +925,17 @@ class CpuOpExecutor(private val cpu: CraftingCoreBlockEntity) : CraftScheduler.O
         // poll the persisted target coords on the global ResumeScheduler (always ticking).
         cpu.opResumeInfo[op.id]?.let { return startResumePoll(op, it, lvl, snapshot, outputItemId) }
 
+        // A chunk saved as in flight with no resume record had its pull finish before the
+        // save: both handler kinds record the resume as they start an async pull, and no
+        // call is waiting here (that returned above). So it is done, not to be sent again.
+        cpu.opChunkProgress[op.id]?.takeIf { it.inFlight > 0L }?.let {
+            if (finishBatch(op, null)) {
+                processRetries.remove(op.id)
+                processBatchProgress.remove(op.id)
+                return CraftScheduler.OpResult.Completed
+            }
+        }
+
         // FRESH PATH, needs the handler resolved. Look up by the recipe name
         // (hash) the planner picked, NOT by output itemId. When multiple
         // recipes produce the same item (different ingredient paths to the
@@ -954,7 +971,7 @@ class CpuOpExecutor(private val cpu: CraftingCoreBlockEntity) : CraftScheduler.O
                 // gets handed straight to [ProcessingJob] which uses it for
                 // cpu-side network re-discovery on stale-job recovery. The
                 // handler's own dimension is recovered inside
-                // [BlockProcessingHandler.invoke] via [handlerBE.level].
+                // [BlockProcessingHandler.invokeBatches] via [handlerBE.level].
                 return executeBlockHandler(op, lvl, apiMatch, handlerBE, outputItemId)
             }
             return scheduleHandlerWaitRetry(op, "no handler for '${apiMatch.api.name}'")
@@ -1077,6 +1094,11 @@ class CpuOpExecutor(private val cpu: CraftingCoreBlockEntity) : CraftScheduler.O
             .mapValues { (_, pairs) -> pairs.sumOf { it.second } }
         if (apiMatch.api.serial) {
             val result = invokeHandlerAndAnalyze(op, state, perBatchInputMap, apiMatch.api.name, apiMatch.api.outputsAsPairs)
+            // A retry also answers InProgress but leaves no job registered, nothing was sent.
+            val sent = result is CraftScheduler.OpResult.Completed ||
+                (result is CraftScheduler.OpResult.InProgress && processState[op.id] === state)
+            if (sent) markOneInFlight(op)
+            else if (apiMatch.api.serial && !state.pending.isComplete) CraftingHelper.removeActiveSerialJob(apiMatch.api.name)
             reserveWhileInFlight(exclusiveRule, op, state)
             // Outputs already waiting finish the batch on the spot, that is one batch, not the op.
             if (result !is CraftScheduler.OpResult.Completed) return result
@@ -1307,17 +1329,18 @@ class CpuOpExecutor(private val cpu: CraftingCoreBlockEntity) : CraftScheduler.O
 
         // Serial runs one batch per call. Parallel runs chunks sized to what the machine takes.
         val invokeResult = if (apiMatch.api.serial) {
-            BlockProcessingHandler.invoke(
+            BlockProcessingHandler.invokeBatches(
                 cpu = cpu,
                 level = lvl,
                 api = apiMatch.api,
                 handlerBE = handlerBE,
-                perBatchInputs = progress.perBatchInputs,
-                bulkOutputOverride = null,
+                maxBatches = 1L,
                 opId = op.id,
                 inputs = effectiveInputs(op, apiMatch.api),
                 channelKeys = apiMatch.api.inputs.map { handlerBE.channelKeyFor(it) },
-            )
+            ).result.also {
+                if (it is BlockProcessingHandler.InvokeResult.InProgress || it is BlockProcessingHandler.InvokeResult.CompletedSync) markOneInFlight(op)
+            }
         } else {
             invokeChunk(op, lvl, apiMatch, handlerBE, progress)
         }
@@ -1387,28 +1410,32 @@ class CpuOpExecutor(private val cpu: CraftingCoreBlockEntity) : CraftScheduler.O
         val remaining = if (chunk.fit > 0L) minOf(left, chunk.fit) else left
         val inputs = effectiveInputs(op, apiMatch.api)
         val channelKeys = apiMatch.api.inputs.map { handlerBE.channelKeyFor(it) }
+        // The probe is an upper bound, it checks each input on its own. The call itself
+        // sends whole batches a step at a time and stops at the first one that won't fit.
         val batches = BlockProcessingHandler.fittingBatches(apiMatch.api, handlerBE, remaining, inputs, channelKeys)
         if (batches <= 0L) {
             return BlockProcessingHandler.InvokeResult.Retry("the machine has no room for even one batch of '${apiMatch.api.name}'")
         }
-        val result = BlockProcessingHandler.invoke(
+        val sent = BlockProcessingHandler.invokeBatches(
             cpu = cpu,
             level = lvl,
             api = apiMatch.api,
             handlerBE = handlerBE,
-            perBatchInputs = inputs.map { it.itemId to it.count.toLong() * batches },
-            bulkOutputOverride = apiMatch.api.outputs.map { it to it.count.toLong() * batches },
+            maxBatches = batches,
             opId = op.id,
             inputs = inputs,
             channelKeys = channelKeys,
         )
+        val result = sent.result
         if (result is BlockProcessingHandler.InvokeResult.InProgress || result is BlockProcessingHandler.InvokeResult.CompletedSync) {
-            cpu.setChunkProgress(op.id, chunk.copy(inFlight = batches))
-        } else if (result is BlockProcessingHandler.InvokeResult.Retry && batches > 1L) {
-            // The probe read high, e.g. two inputs sharing one inventory. Cap the next try lower.
-            cpu.setChunkProgress(op.id, chunk.copy(fit = batches / 2L))
+            cpu.setChunkProgress(op.id, chunk.copy(inFlight = sent.batches))
         }
         return result
+    }
+
+    /** A one-batch-per-call op just sent its batch: record it in flight on the saved chunk. */
+    private fun markOneInFlight(op: Operation.Process) {
+        cpu.opChunkProgress[op.id]?.let { cpu.setChunkProgress(op.id, it.copy(inFlight = 1L)) }
     }
 
     /** Count a handler call that just finished, true when the op is done. A chunked op adds
@@ -1483,6 +1510,12 @@ class CpuOpExecutor(private val cpu: CraftingCoreBlockEntity) : CraftScheduler.O
         }
         val scheduler = damien.nodeworks.script.ResumeScheduler.scheduler
         val pending = CraftingHelper.PendingHandlerJob()
+        // A serial recipe's batch still in the machine holds the recipe's serial gate again,
+        // as it did before the reload, so no other call starts beside it.
+        snapshot.findProcessingApiByName(info.processingApiName)?.api?.takeIf { it.serial }?.let { api ->
+            CraftingHelper.addActiveSerialJob(api.name)
+            pending.onCompleteCallback = { CraftingHelper.removeActiveSerialJob(api.name) }
+        }
         // The machine still holds this op's items, so its handler stays this op's until
         // they are out, the same as it would have been had the world not reloaded.
         exclusiveHandlerFor(op, lvl, snapshot)?.let { (handlerLevel, handler) ->
