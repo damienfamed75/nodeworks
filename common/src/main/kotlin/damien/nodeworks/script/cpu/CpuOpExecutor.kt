@@ -1488,6 +1488,13 @@ class CpuOpExecutor(private val cpu: CraftingCoreBlockEntity) : CraftScheduler.O
         snapshot: damien.nodeworks.network.NetworkSnapshot,
         outputItemId: String
     ): CraftScheduler.OpResult {
+        // The machines are in the handler's dimension, which for a recipe from a Receiver
+        // Antenna is not the CPU's. A saved dimension that is gone fails the op rather than
+        // polling the same coordinates in another world. Old saves have none: the CPU's.
+        val targetLevel = if (info.dimension == null) lvl else lvl.server.getLevel(info.dimension)
+            ?: return CraftScheduler.OpResult.Failed(
+                "Resume polling failed: ${info.processingApiName}, dimension ${info.dimension.identifier()} is not loaded"
+            )
         // BatchProgress as a single-batch, no-input bulk op (items already in machine).
         processBatchProgress.getOrPut(op.id) {
             val outputTotal = info.outputs.firstOrNull { (template, _) ->
@@ -1544,9 +1551,12 @@ class CpuOpExecutor(private val cpu: CraftingCoreBlockEntity) : CraftScheduler.O
             serial = false
         )
         val resumeJob = ProcessingJob(syntheticApi, cpu, lvl, scheduler, pending, resumeOutputs, op.id)
-        val getters = info.pullTargets.map { (pos, face) ->
+        val getters = info.pullTargets.mapIndexed { i, (pos, face) ->
+            // A target the handler limited to some slots stays limited to them.
+            val slots = info.pullSlots.getOrNull(i)
             damien.nodeworks.script.CardHandle.StorageGetter {
-                PlatformServices.storage.getItemStorage(lvl, pos, face)
+                if (slots != null) PlatformServices.storage.getSlottedStorage(targetLevel, pos, face)?.filteredBySlots(slots)
+                else PlatformServices.storage.getItemStorage(targetLevel, pos, face)
             }
         }
         cpu.setCrafting(true, outputItemId.substringAfter(':').replace('_', ' '))
