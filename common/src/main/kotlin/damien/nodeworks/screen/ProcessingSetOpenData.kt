@@ -28,6 +28,7 @@ data class ProcessingSetOpenData(
     val timeout: Int,
     val fuzzy: Boolean,
     val serial: Boolean,
+    val metadataAny: Boolean = false,
 ) {
     companion object {
         // Display name (cosmetic), no longer the handler key. 1024 chars is
@@ -71,7 +72,8 @@ data class ProcessingSetOpenData(
                 val timeout = buf.readVarInt()
                 val fuzzy = buf.readBoolean()
                 val serial = buf.readBoolean()
-                return ProcessingSetOpenData(name, inputs, inputSlots, outputs, outputSlots, timeout, fuzzy, serial)
+                val metadataAny = buf.readBoolean()
+                return ProcessingSetOpenData(name, inputs, inputSlots, outputs, outputSlots, timeout, fuzzy, serial, metadataAny)
             }
 
             override fun encode(buf: FriendlyByteBuf, data: ProcessingSetOpenData) {
@@ -100,6 +102,7 @@ data class ProcessingSetOpenData(
                 buf.writeVarInt(data.timeout)
                 buf.writeBoolean(data.fuzzy)
                 buf.writeBoolean(data.serial)
+                buf.writeBoolean(data.metadataAny)
             }
         }
     }

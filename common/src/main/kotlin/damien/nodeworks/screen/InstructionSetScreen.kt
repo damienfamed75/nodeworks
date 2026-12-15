@@ -58,18 +58,20 @@ class InstructionSetScreen(
         private const val RESULT_X = 128
         private const val RESULT_Y = INPUT_SECTION_Y + 18  // middle row
 
-        // Clear-all + substitutions toggle, stacked left of the input grid and
-        // centered as a pair against the 3-row grid. The pair is the
-        // substitutions button on top, a 2px gap, then the [x] beneath.
+        // Substitutions toggle, metadata toggle and clear-all, stacked left of the
+        // input grid with 2px gaps and centered as a column against the 3-row grid.
         private const val CLEAR_BTN_SIZE = 14
         private const val CLEAR_BTN_X = 16
         private const val SUBST_BTN_SIZE = 14
         private const val SUBST_BTN_X = CLEAR_BTN_X
         private const val SUBST_ICON_SIZE = 9
+        private const val META_BTN_SIZE = 14
+        private const val META_BTN_X = CLEAR_BTN_X
         private const val BTN_PAIR_GAP = 2
-        private const val BTN_PAIR_H = SUBST_BTN_SIZE + BTN_PAIR_GAP + CLEAR_BTN_SIZE
+        private const val BTN_PAIR_H = SUBST_BTN_SIZE + BTN_PAIR_GAP + META_BTN_SIZE + BTN_PAIR_GAP + CLEAR_BTN_SIZE
         private const val SUBST_BTN_Y = INPUT_SECTION_Y + (INPUT_SECTION_H - BTN_PAIR_H) / 2
-        private const val CLEAR_BTN_Y = SUBST_BTN_Y + SUBST_BTN_SIZE + BTN_PAIR_GAP
+        private const val META_BTN_Y = SUBST_BTN_Y + SUBST_BTN_SIZE + BTN_PAIR_GAP
+        private const val CLEAR_BTN_Y = META_BTN_Y + META_BTN_SIZE + BTN_PAIR_GAP
 
         private const val WHITE = 0xFFFFFFFF.toInt()
 
@@ -77,6 +79,8 @@ class InstructionSetScreen(
         const val BTN_ID_CLEAR_GRID = 0
         /** Menu-button ID sent to the server to toggle the substitutions flag. */
         const val BTN_ID_TOGGLE_SUBSTITUTIONS = 1
+        /** Menu-button ID sent to the server to toggle Metadata: Exact / Any. */
+        const val BTN_ID_TOGGLE_METADATA = 2
 
         private val BG_TEXTURE = Identifier.fromNamespaceAndPath(
             "nodeworks", "textures/gui/instruction_set_bg.png"
@@ -160,6 +164,39 @@ class InstructionSetScreen(
             )
         }
 
+        // Metadata toggle: Exact (data must match) or Any (match by item only).
+        val metaX = x + META_BTN_X
+        val metaY = y + META_BTN_Y
+        val metaDrawW = META_BTN_SIZE - 1
+        val metaDrawH = META_BTN_SIZE - 1
+        val metaHover = mouseX in metaX until metaX + META_BTN_SIZE && mouseY in metaY until metaY + META_BTN_SIZE
+        (if (metaHover) NineSlice.BUTTON_HOVER else NineSlice.BUTTON).draw(graphics, metaX, metaY, metaDrawW, metaDrawH)
+        val metaIcon = if (menu.getMetadataAny()) Icons.FILTER_ANY_NBT else Icons.FILTER_NBT
+        metaIcon.drawTopLeft(
+            graphics,
+            metaX + (metaDrawW - SUBST_ICON_SIZE) / 2,
+            metaY + (metaDrawH - SUBST_ICON_SIZE) / 2,
+            SUBST_ICON_SIZE, SUBST_ICON_SIZE,
+        )
+        if (metaHover) {
+            if (menu.getMetadataAny()) queueTooltip(
+                mouseX, mouseY,
+                "Metadata: Any",
+                "Ingredients match by item only, whatever",
+                "data they carry (stats, enchantments, names).",
+                "Data the recipe needs still has to match.",
+                "Each copy keeps its data.",
+                "Click to toggle.",
+            ) else queueTooltip(
+                mouseX, mouseY,
+                "Metadata: Exact",
+                "Ingredients must match their data exactly.",
+                "Enchanted, renamed or otherwise changed",
+                "copies are left alone.",
+                "Click to toggle.",
+            )
+        }
+
         // Player inventory, separate panel.
         NineSlice.WINDOW_FRAME.draw(graphics, x, y + INV_PANEL_Y, FRAME_W, INV_PANEL_H)
         graphics.drawString(font, "Inventory", x + INV_X, y + INV_LABEL_Y, LABEL_COLOR)
@@ -183,6 +220,12 @@ class InstructionSetScreen(
             val substY = topPos + SUBST_BTN_Y
             if (mx in substX until substX + SUBST_BTN_SIZE && my in substY until substY + SUBST_BTN_SIZE) {
                 Minecraft.getInstance().gameMode?.handleInventoryButtonClick(menu.containerId, BTN_ID_TOGGLE_SUBSTITUTIONS)
+                return true
+            }
+            val metaX = leftPos + META_BTN_X
+            val metaY = topPos + META_BTN_Y
+            if (mx in metaX until metaX + META_BTN_SIZE && my in metaY until metaY + META_BTN_SIZE) {
+                Minecraft.getInstance().gameMode?.handleInventoryButtonClick(menu.containerId, BTN_ID_TOGGLE_METADATA)
                 return true
             }
         }

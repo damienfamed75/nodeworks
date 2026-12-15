@@ -64,6 +64,10 @@ sealed class Operation {
         /** Take only stacks whose components equal [componentsPatch], a plain one included.
          *  Without it a plain pull takes any variant of the item. */
         val exactVariant: Boolean = false,
+        /** "Metadata: Any": take any copy of [itemId] whatever data it carries and store
+         *  it plain. A worn copy is taken, keeping its wear, only with [metadataAnyWorn]. */
+        val metadataAny: Boolean = false,
+        val metadataAnyWorn: Boolean = false,
     ) : Operation() {
         override val baseCost: Int get() = CpuRules.PULL_BASE_COST
 
@@ -111,6 +115,9 @@ sealed class Operation {
          *  the recipe needs. Empty means every slot is the plain item of its id, which is
          *  also how plans saved before the stacks were kept read. */
         val recipeStacks: List<net.minecraft.world.item.ItemStack> = emptyList(),
+        /** "Metadata: Any": each ingredient may be any copy of its item, data and all,
+         *  and the result keeps whatever data the recipe gives it. */
+        val metadataAny: Boolean = false,
     ) : Operation() {
         override val baseCost: Int get() = CpuRules.EXECUTE_BASE_COST
     }
@@ -152,6 +159,8 @@ sealed class Operation {
                 tag.putString("itemId", itemId)
                 tag.putLong("amount", amount)
                 if (exactVariant) tag.putBoolean("exact", true)
+                if (metadataAny) tag.putBoolean("metaAny", true)
+                if (metadataAnyWorn) tag.putBoolean("metaAnyWorn", true)
                 // Persist the patch (registry-id encoded), not the hash.
                 val patch = componentsPatch
                 if (patch != null && patch.size() > 0) {
@@ -190,6 +199,7 @@ sealed class Operation {
                 tag.putString("out", outputItemId)
                 tag.putLong("outCount", outputCount)
                 tag.putLong("executions", executions)
+                if (metadataAny) tag.putBoolean("metaAny", true)
                 if (recipeStacks.any { !it.isEmpty && it.componentsPatch.size() > 0 }) {
                     val ops = net.minecraft.resources.RegistryOps.create(net.minecraft.nbt.NbtOps.INSTANCE, registries)
                     val list = ListTag()
@@ -250,6 +260,8 @@ sealed class Operation {
                         tag.getLongOr("amount", 0L),
                         patch,
                         tag.getBooleanOr("exact", false),
+                        tag.getBooleanOr("metaAny", false),
+                        tag.getBooleanOr("metaAnyWorn", false),
                     )
                 }
                 "process" -> Process(
@@ -267,6 +279,7 @@ sealed class Operation {
                         tag.getLongOr("outCount", 0L),
                         tag.getLongOr("executions", 0L),
                         readRecipeStacks(tag, registries, recipe.size),
+                        tag.getBooleanOr("metaAny", false),
                     )
                 }
                 "deliver" -> Deliver(

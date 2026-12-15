@@ -145,6 +145,21 @@ class CpuFeasibilityPeakTest {
     }
 
     @Test
+    fun metadataAnyPullCountsEachKindOfCopyAsAType() {
+        // An "Any" pull of 40 seeds that may come as 40 different stat combinations
+        // can fill 40 buffer types, not one.
+        val seeds = CraftTreeNode(
+            itemId = "test:seed", itemName = "seed", count = 40, source = "storage",
+            templateName = "", resolvedBy = "storage", inStorage = 40, children = emptyList(),
+            bufferKey = BufferKey.Key("test:seed", ""), metadataAny = true, bufferTypes = 40,
+        )
+        val tree = craft("test:root", 1, listOf(seeds))
+        assertEquals(41, CpuFeasibility.check(tree, 3840L, 87).uniqueTypes)
+        assertFalse(CpuFeasibility.check(tree, 3840L, 40).ok)
+        assertTrue(CpuFeasibility.check(tree, 3840L, 41).ok)
+    }
+
+    @Test
     fun batchSurplusStaysInTheBuffer() {
         // 22 coal blocks make 198 coal, the torches use 192. The 6 spare coal stay.
         val coal = CraftTreeNode(

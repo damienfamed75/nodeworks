@@ -59,7 +59,7 @@ object CpuFeasibility {
         val noHandler = ArrayList<CraftTreeBuilder.CraftTreeNode>()
         var leaves = 0L
         var growth = 0L
-        // Kinds of copy a pull may add beyond its own bucket (worn copies).
+        // Kinds of copy a pull may add beyond its own bucket (worn copies, Any copies with data).
         var extraTypes = 0
 
         val stack = ArrayDeque<CraftTreeBuilder.CraftTreeNode>()

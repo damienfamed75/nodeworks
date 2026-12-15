@@ -38,12 +38,13 @@ class InstructionSet(properties: Properties) : Item(properties) {
         val stack = player.getItemInHand(hand)
         val recipe = getRecipeStacks(stack)
         val subs = getSubstitutions(stack)
+        val metadataAny = getMetadataAny(stack)
         val serverPlayer = player as ServerPlayer
 
         PlatformServices.menu.openExtendedMenu(
             serverPlayer,
             Component.translatable("container.nodeworks.instruction_set"),
-            InstructionSetOpenData(BlockPos.ZERO, -1, -1, recipe, subs),
+            InstructionSetOpenData(BlockPos.ZERO, -1, -1, recipe, subs, metadataAny),
             InstructionSetOpenData.STREAM_CODEC,
             { syncId, inv, p -> InstructionSetScreenHandler.createHandheld(syncId, inv, hand, stack) }
         )
@@ -76,6 +77,7 @@ class InstructionSet(properties: Properties) : Item(properties) {
         private const val OUTPUT_KEY = "output"
         private const val OUTPUT_COUNT_KEY = "outputCount"
         private const val SUBSTITUTIONS_KEY = "allowSubstitutions"
+        private const val METADATA_ANY_KEY = "metadataAny"
 
         fun getRecipe(stack: ItemStack): List<String> {
             val customData = stack.get(DataComponents.CUSTOM_DATA) ?: return List(9) { "" }
@@ -157,6 +159,15 @@ class InstructionSet(properties: Properties) : Item(properties) {
             return customData.copyTag().getBooleanOr(SUBSTITUTIONS_KEY, true)
         }
 
+        /** "Metadata: Any": every ingredient matches by item alone, whatever data a copy
+         *  carries (seed stats, enchantments, names). Off ("Metadata: Exact") a plain
+         *  ingredient takes only plain or worn copies and a kept variant only itself.
+         *  Defaults to false, so cards saved before the setting existed stay exact. */
+        fun getMetadataAny(stack: ItemStack): Boolean {
+            val customData = stack.get(DataComponents.CUSTOM_DATA) ?: return false
+            return customData.copyTag().getBooleanOr(METADATA_ANY_KEY, false)
+        }
+
         fun setRecipe(
             stack: ItemStack,
             recipe: List<String>,
@@ -167,6 +178,7 @@ class InstructionSet(properties: Properties) : Item(properties) {
             /** The grid as laid out, parallel to [recipe]. Slots carrying components are
              *  kept beside the ids, a grid of plain items leaves the card as it was. */
             ingredientStacks: List<ItemStack> = emptyList(),
+            metadataAny: Boolean = false,
         ) {
             require(recipe.size == 9)
             val tag = CompoundTag()
@@ -178,6 +190,7 @@ class InstructionSet(properties: Properties) : Item(properties) {
             tag.putString(OUTPUT_KEY, output)
             tag.putInt(OUTPUT_COUNT_KEY, outputCount.coerceIn(1, 99))
             tag.putBoolean(SUBSTITUTIONS_KEY, allowSubstitutions)
+            if (metadataAny) tag.putBoolean(METADATA_ANY_KEY, true)
             stack.set(DataComponents.CUSTOM_DATA, CustomData.of(tag))
             // The previous recipe's result no longer applies.
             stack.remove(damien.nodeworks.registry.ModDataComponents.INSTRUCTION_SET_OUTPUT)
