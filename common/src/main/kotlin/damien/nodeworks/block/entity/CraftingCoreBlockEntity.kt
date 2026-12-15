@@ -946,11 +946,13 @@ class CraftingCoreBlockEntity(
                 opResumeInfo.isEmpty() && scheduler.currentPlan == null
             ) {
                 resumeScheduled = true
-                // Defer 2 seconds (40 ticks) to ensure chunk neighbors are loaded
+                // Defer 2 seconds (40 ticks) to ensure chunk neighbors are loaded. Counted
+                // from now: the scheduler's clock runs on across worlds in one session.
+                val resumeAt = damien.nodeworks.script.ResumeScheduler.scheduler.currentTick + 40
                 damien.nodeworks.script.ResumeScheduler.scheduler.addPendingJob(
                     damien.nodeworks.script.SchedulerImpl.PendingJob(
                         pollFn = pollFnResume@{
-                            if (damien.nodeworks.script.ResumeScheduler.scheduler.currentTick < 40) return@pollFnResume false
+                            if (damien.nodeworks.script.ResumeScheduler.scheduler.currentTick < resumeAt) return@pollFnResume false
                             resumePendingJobs()
                             true
                         },

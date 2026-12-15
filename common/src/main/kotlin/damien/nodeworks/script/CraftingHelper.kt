@@ -36,6 +36,9 @@ object CraftingHelper {
     val activeSerialJobsView: Set<String> get() = activeSerialJobs
     fun addActiveSerialJob(name: String) { activeSerialJobs.add(name) }
     fun removeActiveSerialJob(name: String) { activeSerialJobs.remove(name) }
+    /** Frees every serial gate. On server stop the polls that would have freed them are
+     *  dropped without a callback, so a gate would stay shut into the next world. */
+    fun clearActiveSerialJobs() { activeSerialJobs.clear() }
 
     data class CraftResult(
         val outputItemId: String,
