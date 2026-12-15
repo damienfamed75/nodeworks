@@ -100,17 +100,20 @@ class SchedulerImpl(
 
         val doneJobs = mutableListOf<PendingJob>()
         for (job in pendingJobs.toList()) {
-            if (tickCount >= job.timeoutAt) {
-                doneJobs.add(job)
-                job.onComplete?.invoke(false)
-                continue
-            }
+            // Polled once more at its deadline before it times out, so a job whose timeout
+            // is shorter than the gap to its first tick still gets a look.
             try {
                 if (job.pollFn()) {
                     doneJobs.add(job)
                     job.onComplete?.invoke(true)
+                    continue
                 }
             } catch (_: Exception) {
+                doneJobs.add(job)
+                job.onComplete?.invoke(false)
+                continue
+            }
+            if (tickCount >= job.timeoutAt) {
                 doneJobs.add(job)
                 job.onComplete?.invoke(false)
             }

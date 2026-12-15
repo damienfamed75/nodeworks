@@ -2,6 +2,7 @@ package damien.nodeworks.script.cpu
 
 import damien.nodeworks.script.CraftingHelper
 import net.minecraft.core.BlockPos
+import net.minecraft.core.GlobalPos
 import net.minecraft.resources.ResourceKey
 import net.minecraft.world.level.Level
 
@@ -20,7 +21,9 @@ import net.minecraft.world.level.Level
  */
 object HandlerReservations {
 
-    class Holder(val cpuPos: BlockPos, val opId: Int, val pending: CraftingHelper.PendingHandlerJob)
+    /** [cpu] is the owning CPU with its dimension, so CPUs at the same coordinates in two
+     *  dimensions never release or take over each other's claims. */
+    class Holder(val cpu: GlobalPos, val opId: Int, val pending: CraftingHelper.PendingHandlerJob)
 
     /** Keyed by a handler block's dimension and position, or by an exclusive
      *  `network:recipes` rule itself, which compares by identity. */
@@ -46,20 +49,31 @@ object HandlerReservations {
     @Synchronized
     fun reserve(key: Any, holder: Holder): Boolean {
         val current = holder(key)
-        if (current != null && (current.cpuPos != holder.cpuPos || current.opId != holder.opId)) return false
+        if (current != null && (current.cpu != holder.cpu || current.opId != holder.opId)) return false
         byHandler[key] = holder
         return true
     }
 
-    /** Drops every reservation held by ops of the CPU at [cpuPos]. */
+    /** Drops every reservation held by ops of [cpu]. */
     @Synchronized
-    fun releaseAll(cpuPos: BlockPos) {
-        byHandler.values.removeIf { it.cpuPos == cpuPos }
+    fun releaseAll(cpu: GlobalPos) {
+        byHandler.values.removeIf { it.cpu == cpu }
+    }
+
+    /** Keeps every live claim of [cpu] held while the CPU is unloaded: its jobs' items are
+     *  still in the machines, but its polls stop and would otherwise free the handlers for
+     *  another CPU to fill. The CPU takes them over again when it loads. */
+    @Synchronized
+    fun holdAll(cpu: GlobalPos) {
+        for (entry in byHandler.entries) {
+            val h = entry.value
+            if (h.cpu == cpu && !h.pending.isComplete) entry.setValue(Holder(cpu, h.opId, CraftingHelper.PendingHandlerJob()))
+        }
     }
 
     @Synchronized
-    fun release(cpuPos: BlockPos, opId: Int) {
-        byHandler.values.removeIf { it.cpuPos == cpuPos && it.opId == opId }
+    fun release(cpu: GlobalPos, opId: Int) {
+        byHandler.values.removeIf { it.cpu == cpu && it.opId == opId }
     }
 
     @Synchronized

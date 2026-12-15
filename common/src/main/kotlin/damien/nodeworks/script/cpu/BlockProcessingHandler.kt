@@ -93,7 +93,7 @@ object BlockProcessingHandler {
                 ?: return@mapNotNull null
             cap.adjacentPos to cap.defaultFace
         }
-        job.startPoll(getters, pullTargets)
+        job.startPoll(getters, pullTargets, handlerLevel.dimension())
 
         // startPoll completes synchronously when outputs were sitting in the
         // cards already; the pending result reflects that.
