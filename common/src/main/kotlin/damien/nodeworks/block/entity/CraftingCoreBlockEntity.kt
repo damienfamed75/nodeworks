@@ -406,6 +406,9 @@ class CraftingCoreBlockEntity(
         /** The slots each of [pullTargets] is limited to, by index, null for the whole
          *  inventory. Empty when no target has a limit, or for older saves. */
         val pullSlots: List<Set<Int>?> = emptyList(),
+        /** The handler block that takes one job at a time this job holds, so a reload can
+         *  hold it again before anything else runs. Null when it holds none. */
+        val heldHandler: net.minecraft.core.GlobalPos? = null,
     )
 
     /** Keyed by Operation.id. Persisted across save/load. */
@@ -933,6 +936,19 @@ class CraftingCoreBlockEntity(
     override fun setLevel(level: net.minecraft.world.level.Level) {
         super.setLevel(level)
         if (level is ServerLevel) {
+            // Jobs still in their machines hold their handlers again right away, before this
+            // or any other CPU dispatches, so no other recipe goes into a busy machine. The
+            // resumed job takes the claim over when it polls; until then nothing completes it.
+            for ((opId, info) in opResumeInfo) {
+                val held = info.heldHandler ?: continue
+                damien.nodeworks.script.cpu.HandlerReservations.reserve(
+                    held.dimension(), held.pos(),
+                    damien.nodeworks.script.cpu.HandlerReservations.Holder(
+                        net.minecraft.core.GlobalPos.of(level.dimension(), worldPosition), opId,
+                        damien.nodeworks.script.CraftingHelper.PendingHandlerJob(),
+                    ),
+                )
+            }
             NodeConnectionHelper.trackNode(level, worldPosition)
             NodeConnectionHelper.queueRevalidation(level, worldPosition)
             // Defer recalc, neighbors may not be loaded yet.
@@ -1111,10 +1127,27 @@ class CraftingCoreBlockEntity(
         }
     }
 
+    /** Set when this entity goes away because its chunk unloads, see [onChunkUnloaded]. */
+    private var chunkUnloading = false
+
+    /** NeoForge's `IBlockEntityExtension.onChunkUnloaded`, called just before [setRemoved]
+     *  when the chunk unloads. This module compiles against vanilla, so it is not marked
+     *  `override`; the matching name and signature still take over NeoForge's empty default
+     *  at runtime. Should that ever stop matching, an unload simply frees the handlers. */
+    fun onChunkUnloaded() {
+        chunkUnloading = true
+    }
+
     override fun setRemoved() {
         damien.nodeworks.render.NodeConnectionRenderer.trackConnectable(level, worldPosition, false)
         val lvl = level
         if (lvl is ServerLevel) {
+            // Unloaded with its chunk: its items are still in the machines, so keep the
+            // handlers held until it loads again and resumes. Removed any other way (broken,
+            // /setblock, a structure), it is gone, so free them.
+            val owner = net.minecraft.core.GlobalPos.of(lvl.dimension(), worldPosition)
+            if (chunkUnloading) damien.nodeworks.script.cpu.HandlerReservations.holdAll(owner)
+            else damien.nodeworks.script.cpu.HandlerReservations.releaseAll(owner)
             NodeConnectionHelper.removeAllConnections(lvl, this)
             NodeConnectionHelper.untrackNode(lvl, worldPosition)
         }
@@ -1189,6 +1222,10 @@ class CraftingCoreBlockEntity(
                 c.putInt("op", opId)
                 c.putString("api", info.processingApiName)
                 info.dimension?.let { c.putString("dim", it.identifier().toString()) }
+                info.heldHandler?.let {
+                    c.putString("hdim", it.dimension().identifier().toString())
+                    c.putLong("hpos", it.pos().asLong())
+                }
                 val outsList = c.childrenList("outputs")
                 for ((i, out) in info.outputs.withIndex()) {
                     val (template, ct) = out
@@ -1354,7 +1391,11 @@ class CraftingCoreBlockEntity(
                 ?.let { net.minecraft.resources.Identifier.tryParse(it) }
                 ?.let { net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.DIMENSION, it) }
             val pullSlots = if (targetSlots.all { it == null }) emptyList() else targetSlots
-            opResumeInfo[opId] = OpResumeInfo(api, outputs, targets, outputsPerOp, optionals, dimension, pullSlots)
+            val heldHandler = c.getStringOr("hdim", "").takeIf { it.isNotEmpty() }
+                ?.let { net.minecraft.resources.Identifier.tryParse(it) }
+                ?.let { net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.DIMENSION, it) }
+                ?.let { net.minecraft.core.GlobalPos.of(it, BlockPos.of(c.getLongOr("hpos", 0L))) }
+            opResumeInfo[opId] = OpResumeInfo(api, outputs, targets, outputsPerOp, optionals, dimension, pullSlots, heldHandler)
         }
         // Defensive cleanup: opResumeInfo entries reference op IDs that only mean anything
         // within the loaded scheduler plan. If no plan (or different ops), drop them.
@@ -1362,6 +1403,8 @@ class CraftingCoreBlockEntity(
         if (opResumeInfo.keys.any { it !in planOpIds }) {
             opResumeInfo.keys.retainAll(planOpIds)
         }
+        // A finished op's record would never be polled again, and would hold its handler.
+        opResumeInfo.keys.removeAll(scheduler.completedOpIds)
         opChunkProgress.clear()
         for (c in input.childrenListOrEmpty("opChunkProgress")) {
             val opId = c.getIntOr("op", -1)

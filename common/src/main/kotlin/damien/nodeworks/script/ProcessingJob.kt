@@ -418,7 +418,7 @@ class ProcessingJob(
         // Update per-op resume info so a save mid-stream resumes with the right remaining count.
         if (!stale && opId >= 0 && cpu.opResumeInfo[opId] != null) {
             val existing = cpu.opResumeInfo[opId]!!
-            cpu.setOpResume(opId, resumeInfo(existing.pullTargets, existing.dimension, existing.pullSlots))
+            cpu.setOpResume(opId, resumeInfo(existing.pullTargets, existing.dimension, existing.pullSlots).copy(heldHandler = existing.heldHandler))
         }
         return false
     }

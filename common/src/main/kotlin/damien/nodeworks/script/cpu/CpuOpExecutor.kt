@@ -50,6 +50,12 @@ class CpuOpExecutor(private val cpu: CraftingCoreBlockEntity) : CraftScheduler.O
     )
     private val processState = mutableMapOf<Int, ProcessState>()
 
+    /** This CPU as a handler-claim owner, dimension included. */
+    private val owner: net.minecraft.core.GlobalPos
+        get() = net.minecraft.core.GlobalPos.of(
+            cpu.level?.dimension() ?: net.minecraft.world.level.Level.OVERWORLD, cpu.blockPos,
+        )
+
     /** Per-op batch progress for Process ops that represent multiple handler invocations
      *  (e.g. a "smelt 5 iron" op cycles through 5 single-batch invocations internally).
      *  Separate from [processState] because state gets rebuilt each invocation while this
@@ -416,7 +422,7 @@ class CpuOpExecutor(private val cpu: CraftingCoreBlockEntity) : CraftScheduler.O
 
         val snapshot = snapshotForTick(lvl)
 
-        return try {
+        val result = try {
             when (op) {
                 is Operation.Pull -> executePull(op, lvl, snapshot)
                 is Operation.Process -> executeProcess(op, lvl, snapshot)
@@ -427,6 +433,12 @@ class CpuOpExecutor(private val cpu: CraftingCoreBlockEntity) : CraftScheduler.O
             logger.warn("Op {} execution threw: {}", op, e.message, e)
             CraftScheduler.OpResult.Failed("Executor threw: ${e.message}")
         }
+        // A finished op holds no handler. A claim held over a reload waits on a job that
+        // never completes by itself, and would keep the handler from this CPU's other ops.
+        if (op is Operation.Process && (result is CraftScheduler.OpResult.Completed || result is CraftScheduler.OpResult.Failed)) {
+            HandlerReservations.release(owner, op.id)
+        }
+        return result
     }
 
     // =====================================================================
@@ -984,7 +996,7 @@ class CpuOpExecutor(private val cpu: CraftingCoreBlockEntity) : CraftScheduler.O
         val exclusiveRule = resolved.rule?.takeIf { it.exclusive }
         if (exclusiveRule != null) {
             val holder = HandlerReservations.holder(exclusiveRule)
-            if (holder != null && (holder.cpuPos != cpu.blockPos || holder.opId != op.id)) {
+            if (holder != null && (holder.cpu != owner || holder.opId != op.id)) {
                 op.readyAt = lvl.gameTime + HANDLER_BUSY_BACKOFF_TICKS
                 return CraftScheduler.OpResult.Deferred
             }
@@ -1118,7 +1130,7 @@ class CpuOpExecutor(private val cpu: CraftingCoreBlockEntity) : CraftScheduler.O
      *  free, and the reservation ends by itself when the job's pulls complete. */
     private fun reserveWhileInFlight(rule: damien.nodeworks.script.RecipeHandlerRule?, op: Operation.Process, state: ProcessState) {
         if (rule == null || processState[op.id] !== state || state.pending.isComplete) return
-        HandlerReservations.reserve(rule, HandlerReservations.Holder(cpu.blockPos, op.id, state.pending))
+        HandlerReservations.reserve(rule, HandlerReservations.Holder(owner, op.id, state.pending))
     }
 
     /** Parallel Lua-handler call for the next chunk of the op's batches. A handler can't be
@@ -1319,7 +1331,18 @@ class CpuOpExecutor(private val cpu: CraftingCoreBlockEntity) : CraftScheduler.O
         val handlerLevel = handlerBE.level as? ServerLevel
         if (handlerBE.exclusiveUse && handlerLevel != null) {
             val holder = HandlerReservations.holder(handlerLevel.dimension(), handlerBE.blockPos)
-            if (holder != null && (holder.cpuPos != cpu.blockPos || holder.opId != op.id)) {
+            // Reservations live in memory only. After a reload, an op of this CPU whose job
+            // is still in the machine takes its reservation back only when it next runs, so
+            // until then its saved resume record stands in for it. Otherwise another recipe
+            // could go into the busy machine first and jam it with a mix of both.
+            // Records that name their handler restored its claim on load, see
+            // [CraftingCoreBlockEntity.setLevel]; older ones are matched by recipe.
+            val resumedHere = cpu.opResumeInfo.any { (id, info) ->
+                info.heldHandler == null && id != op.id && id !in cpu.scheduler.completedOpIds &&
+                    cpu.scheduler.currentPlan?.ops?.firstOrNull { it.id == id }
+                        .let { it is Operation.Process && handlerBE.handles(it.processingApiName) }
+            }
+            if (resumedHere || (holder != null && (holder.cpu != owner || holder.opId != op.id))) {
                 val now = (cpu.level as? ServerLevel)?.gameTime ?: 0L
                 op.readyAt = now + HANDLER_BUSY_BACKOFF_TICKS
                 return CraftScheduler.OpResult.Deferred
@@ -1350,8 +1373,12 @@ class CpuOpExecutor(private val cpu: CraftingCoreBlockEntity) : CraftScheduler.O
                 if (handlerBE.exclusiveUse && handlerLevel != null) {
                     HandlerReservations.reserve(
                         handlerLevel.dimension(), handlerBE.blockPos,
-                        HandlerReservations.Holder(cpu.blockPos, op.id, invokeResult.pending),
+                        HandlerReservations.Holder(owner, op.id, invokeResult.pending),
                     )
+                    // Saved with the job, so a reload holds this handler again at once.
+                    cpu.opResumeInfo[op.id]?.let {
+                        cpu.setOpResume(op.id, it.copy(heldHandler = net.minecraft.core.GlobalPos.of(handlerLevel.dimension(), handlerBE.blockPos)))
+                    }
                 }
                 val state = ProcessState(
                     pending = invokeResult.pending,
@@ -1525,11 +1552,15 @@ class CpuOpExecutor(private val cpu: CraftingCoreBlockEntity) : CraftScheduler.O
         }
         // The machine still holds this op's items, so its handler stays this op's until
         // they are out, the same as it would have been had the world not reloaded.
-        exclusiveHandlerFor(op, lvl, snapshot)?.let { (handlerLevel, handler) ->
-            HandlerReservations.reserve(
-                handlerLevel.dimension(), handler.blockPos,
-                HandlerReservations.Holder(cpu.blockPos, op.id, pending),
+        val held = info.heldHandler
+            ?: exclusiveHandlerFor(op, lvl, snapshot)?.let { (handlerLevel, handler) ->
+                net.minecraft.core.GlobalPos.of(handlerLevel.dimension(), handler.blockPos)
+            }
+        if (held != null && !HandlerReservations.reserve(
+                held.dimension(), held.pos(), HandlerReservations.Holder(owner, op.id, pending),
             )
+        ) {
+            logger.warn("CPU {} op {}: handler {} is held by another job while this one's items are still in it", cpu.blockPos, op.id, held)
         }
         // Each entry is the per-operation count with the remainder alongside, the shape the
         // job's bulk override takes, so a bonus copy of the main output is still told apart.
@@ -1642,7 +1673,7 @@ class CpuOpExecutor(private val cpu: CraftingCoreBlockEntity) : CraftScheduler.O
         // Drop the registered state so the next dispatch re-invokes the
         // handler fresh instead of polling a never-completing pending.
         if (state != null) processState.remove(op.id)
-        HandlerReservations.release(cpu.blockPos, op.id)
+        HandlerReservations.release(owner, op.id)
         // Per-op resume info is only meaningful when items actually reached
         // the machine; on a failed-move retry we're starting fresh.
         cpu.clearOpResume(op.id)
@@ -1663,7 +1694,7 @@ class CpuOpExecutor(private val cpu: CraftingCoreBlockEntity) : CraftScheduler.O
     }
 
     override fun onPlanCompleted(plan: CraftPlan) {
-        HandlerReservations.releaseAll(cpu.blockPos)
+        HandlerReservations.releaseAll(owner)
         // Defensive: should be empty by now (each op cleans on completion), but a stuck
         // entry would leak across plans since op IDs reset to 0 each plan.
         val planOpIds = plan.ops.map { it.id }.toSet()
@@ -1704,7 +1735,7 @@ class CpuOpExecutor(private val cpu: CraftingCoreBlockEntity) : CraftScheduler.O
     }
 
     override fun onPlanFailed(plan: CraftPlan, reason: String) {
-        HandlerReservations.releaseAll(cpu.blockPos)
+        HandlerReservations.releaseAll(owner)
         logger.warn("CPU at {}: plan for {} failed: {}", cpu.blockPos, plan.rootItemId, reason)
         val planOpIds = plan.ops.map { it.id }.toSet()
         processState.keys.retainAll { it !in planOpIds }
