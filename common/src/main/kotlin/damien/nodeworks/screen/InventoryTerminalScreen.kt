@@ -155,6 +155,47 @@ class InventoryTerminalScreen(
      *  arriving as success). 0 = no pending close scheduled. */
     private var craftCloseAfterMs: Long = 0
 
+    /** One autocraft request queued from outside the grid, e.g. JEI's Ctrl+click on [+]. */
+    data class CraftRequest(
+        val itemId: String,
+        val name: String,
+        val componentsPatch: DataComponentPatch,
+        val count: Int,
+    )
+
+    /** Requests still waiting for their turn in the craft dialogue. The dialogue handles one
+     *  item at a time, so the next one opens when the current one closes. */
+    private val pendingCraftRequests = ArrayDeque<CraftRequest>()
+
+    /** Replaces any queued requests with [requests] and opens the craft dialogue for the
+     *  first, prefilled with its count. Used by the JEI "craft missing" transfer. */
+    fun requestCrafts(requests: List<CraftRequest>) {
+        pendingCraftRequests.clear()
+        pendingCraftRequests.addAll(requests)
+        if (craftDialogueItemId == null) openNextCraftRequest()
+    }
+
+    /** Opens the craft dialogue for the next queued request, returns false when none is left. */
+    private fun openNextCraftRequest(): Boolean {
+        val next = pendingCraftRequests.removeFirstOrNull() ?: return false
+        craftDialogueItemId = next.itemId
+        craftDialogueItemName = next.name
+        craftDialogueComponentsPatch = next.componentsPatch
+        craftDialogueField?.value = next.count.coerceIn(1, 999).toString()
+        craftDialogueField?.visible = true
+        craftDialogueField?.isFocused = true
+        craftError = null
+        return true
+    }
+
+    /** Closes the craft dialogue, then moves on to the next queued request if there is one. */
+    private fun closeCraftDialogue() {
+        craftDialogueItemId = null
+        craftError = null
+        craftDialogueField?.visible = false
+        openNextCraftRequest()
+    }
+
     /** Called by the client packet handler when the server rejects a craft request.
      *  Re-opens the dialog if it has already been auto-closed. */
     fun setCraftError(message: String) {
@@ -353,10 +394,14 @@ class InventoryTerminalScreen(
         val dialogDw = 160
         val dialogDx = leftPos + (imageWidth - dialogDw) / 2
         val dialogDy = topPos + (imageHeight - 70) / 2
+        // Keep the count across a re-init: JEI returns to this screen after a transfer, which
+        // runs init again after the JEI handler has already opened and prefilled the dialogue.
+        val previousCount = craftDialogueField?.value?.takeIf { craftDialogueItemId != null } ?: "1"
         craftDialogueField = EditBox(font, dialogDx + 24, dialogDy + 28, dialogDw - 48, 12, Component.literal("Count"))
         craftDialogueField!!.setMaxLength(4)
-        craftDialogueField!!.value = "1"
+        craftDialogueField!!.value = previousCount
         craftDialogueField!!.visible = craftDialogueItemId != null
+        craftDialogueField!!.isFocused = craftDialogueItemId != null
         addRenderableWidget(craftDialogueField!!)
 
         // Side buttons
@@ -709,8 +754,7 @@ class InventoryTerminalScreen(
         if (craftCloseAfterMs > 0L && System.currentTimeMillis() >= craftCloseAfterMs) {
             craftCloseAfterMs = 0L
             if (craftError == null && craftDialogueItemId != null) {
-                craftDialogueItemId = null
-                craftDialogueField?.visible = false
+                closeCraftDialogue()
             }
         }
 
@@ -1264,9 +1308,7 @@ class InventoryTerminalScreen(
             }
             if (mx >= cancelBtnX && mx < cancelBtnX + btnW && my >= btnY && my < btnY + 14) {
                 // Cancel button
-                craftDialogueItemId = null
-                craftError = null
-                craftDialogueField?.visible = false
+                closeCraftDialogue()
                 return true
             }
             // Click inside dialogue, consume
@@ -1274,6 +1316,7 @@ class InventoryTerminalScreen(
                 return super.mouseClicked(event, doubleClick)
             }
             // Click outside, close
+            pendingCraftRequests.clear()
             craftDialogueItemId = null
             craftError = null
             craftDialogueField?.visible = false
@@ -1455,6 +1498,7 @@ class InventoryTerminalScreen(
             val viewIndex = scrollOffset * layout.cols + (networkSlot.index - layout.cols)
             val entry = repo.getViewEntry(viewIndex)
             if (entry != null && entry.info.isCraftable && (hasAltDownCompat() || entry.info.count == 0L)) {
+                pendingCraftRequests.clear()
                 craftDialogueItemId = entry.info.itemId
                 craftDialogueItemName = entry.info.name
                 // Preserve the phantom's component patch so the dialogue icon
@@ -1716,6 +1760,7 @@ class InventoryTerminalScreen(
         // Craft dialogue keys
         if (craftDialogueItemId != null) {
             if (keyCode == InputConstants.KEY_ESCAPE) {
+                pendingCraftRequests.clear()
                 craftDialogueItemId = null
                 craftDialogueField?.visible = false
                 return true
@@ -1731,8 +1776,7 @@ class InventoryTerminalScreen(
                         damien.nodeworks.network.InvTerminalCraftPayload(menu.containerId, craftDialogueItemId!!, count, craftDialogueComponentsPatch)
                     )
                 }
-                craftDialogueItemId = null
-                craftDialogueField?.visible = false
+                closeCraftDialogue()
                 return true
             }
             // Let the field handle the input
