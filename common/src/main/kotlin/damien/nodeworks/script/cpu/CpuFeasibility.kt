@@ -6,13 +6,16 @@ import damien.nodeworks.script.CraftTreeBuilder
 /**
  * Pre-flight analysis of a craft job against a CPU's buffer capacity.
  *
- * Walks the craft tree iteratively (no recursion, safe for deep trees) and computes
- * conservative estimates for peak buffer demand. Rejects crafts that provably cannot fit
- * in the CPU's current buffer limits (count or types).
+ * The CPU pulls every ingredient from storage when the craft starts, so nothing
+ * else on the network can take them mid-craft. The buffer must therefore hold all
+ * of the craft's storage ingredients at once. Steps then turn ingredients into
+ * outputs, which usually shrinks the buffer, but a step that puts out more than it
+ * takes in (1 block into 9 ingots) grows it. The peak is bounded by the
+ * ingredients plus every such growth, which never under-counts whatever order the
+ * steps run in. Checking the largest single node alone is not enough: two
+ * branches that each need 2000 ice need 4000 of room together.
  *
- * Does NOT simulate scheduling. Catches obvious infeasibility only, future scheduler
- * work may refine this with tighter bounds. Never over-rejects: if this returns ok,
- * the craft CAN fit (assuming items are available).
+ * Never over-accepts: if this returns ok, the craft fits in the buffer.
  */
 object CpuFeasibility {
 
@@ -20,86 +23,137 @@ object CpuFeasibility {
         val ok: Boolean,
         val reason: String? = null,
         val peakSingleTypeCount: Long = 0L,
-        val uniqueTypes: Int = 0
+        val uniqueTypes: Int = 0,
+        val peakBufferCount: Long = 0L
+    )
+
+    fun check(tree: CraftTreeBuilder.CraftTreeNode, cpu: CraftingCoreBlockEntity): Result =
+        check(analyze(tree), cpu.bufferCapacity, cpu.bufferTypesCapacity)
+
+    fun check(
+        tree: CraftTreeBuilder.CraftTreeNode,
+        bufferCapacity: Long,
+        bufferTypesCapacity: Int
+    ): Result = check(analyze(tree), bufferCapacity, bufferTypesCapacity)
+
+    /** Everything [check] needs from a tree, independent of any CPU. Built once by
+     *  [analyze] and compared against each candidate CPU, so picking a CPU from many
+     *  walks the tree once instead of once per CPU. */
+    class Analysis internal constructor(
+        val tree: CraftTreeBuilder.CraftTreeNode,
+        val uniqueTypes: Int,
+        val peakSingleTypeCount: Long,
+        val peakBufferCount: Long,
+        internal val hasMissing: Boolean,
+        internal val noHandler: List<CraftTreeBuilder.CraftTreeNode>,
     )
 
     /**
-     * Analyze a craft tree against a CPU's buffer capacity. Returns [Result.ok] if the
-     * craft fits, otherwise a player-facing [Result.reason] explaining which limit
-     * the craft would exceed.
+     * One iterative walk (no recursion, safe for deep trees) collecting the type set,
+     * the largest single node, unresolvable nodes and [Analysis.peakBufferCount].
      */
-    fun check(tree: CraftTreeBuilder.CraftTreeNode, cpu: CraftingCoreBlockEntity): Result {
-        val uniqueTypes = mutableSetOf<String>()
+    fun analyze(tree: CraftTreeBuilder.CraftTreeNode): Analysis {
+        val uniqueTypes = HashSet<damien.nodeworks.script.BufferKey.Key>()
         var peakSingleType = 0L
-        val missing = mutableListOf<CraftTreeBuilder.CraftTreeNode>()
-        val noHandler = mutableListOf<CraftTreeBuilder.CraftTreeNode>()
+        var hasMissing = false
+        val noHandler = ArrayList<CraftTreeBuilder.CraftTreeNode>()
+        var leaves = 0L
+        var growth = 0L
+        // Kinds of copy a pull may add beyond its own bucket (worn copies).
+        var extraTypes = 0
 
-        // Iterative BFS so deep trees don't blow the stack
         val stack = ArrayDeque<CraftTreeBuilder.CraftTreeNode>()
         stack.addLast(tree)
         while (stack.isNotEmpty()) {
             val node = stack.removeLast()
             when (node.source) {
-                "missing" -> missing.add(node)
+                "missing" -> hasMissing = true
                 "process_no_handler" -> noHandler.add(node)
                 else -> {
-                    uniqueTypes.add(node.itemId)
-                    val nodeCount = node.count.toLong()
-                    if (nodeCount > peakSingleType) peakSingleType = nodeCount
+                    uniqueTypes.add(node.bufferKey)
+                    val c = node.count.toLong()
+                    if (c > peakSingleType) peakSingleType = c
+                    if (node.source == "storage") {
+                        leaves += c
+                        if (node.bufferTypes > 1) extraTypes += node.bufferTypes - 1
+                    } else {
+                        // A step that puts out more than it takes in grows the buffer.
+                        var input = 0L
+                        // A child's batch surplus stays in the buffer, the step doesn't use it.
+                        for (child in node.children) {
+                            if (child.source != "missing" && child.source != "process_no_handler") {
+                                input += (child.count - child.surplus).coerceAtLeast(0).toLong()
+                            }
+                        }
+                        if (c > input) growth += c - input
+                    }
                 }
             }
             for (child in node.children) stack.addLast(child)
         }
 
+        return Analysis(tree, uniqueTypes.size + extraTypes, peakSingleType, leaves + growth, hasMissing, noHandler)
+    }
+
+    /**
+     * Compare an [analyze]d tree against a buffer capacity. Returns [Result.ok] if the
+     * craft fits, otherwise a player-facing [Result.reason] explaining which limit
+     * the craft would exceed. Kept separate from the block entity so the math
+     * can be unit-tested without a world.
+     */
+    fun check(a: Analysis, bufferCapacity: Long, bufferTypesCapacity: Int): Result {
+        fun fail(reason: String) = Result(
+            ok = false,
+            reason = reason,
+            peakSingleTypeCount = a.peakSingleTypeCount,
+            uniqueTypes = a.uniqueTypes,
+            peakBufferCount = a.peakBufferCount
+        )
+
         // Missing ingredients win over every other check, no point starting a craft that
         // can't finish. Report the first few unresolvable items by name.
-        if (missing.isNotEmpty()) {
-            val shortfalls = shortfalls(tree)
+        if (a.hasMissing) {
+            val shortfalls = shortfalls(a.tree)
             val summary = shortfalls.take(MAX_LISTED).joinToString(", ") { "${it.count}× ${it.name}" }
             val extra = if (shortfalls.size > MAX_LISTED) " (+${shortfalls.size - MAX_LISTED} more)" else ""
-            return Result(
-                ok = false,
-                reason = "Missing ingredients: $summary$extra. No recipe available and not enough in storage.",
-                peakSingleTypeCount = peakSingleType,
-                uniqueTypes = uniqueTypes.size
-            )
+            return fail("Missing ingredients: $summary$extra. No recipe available and not enough in storage.")
         }
 
         // Processing recipes exist but neither a Terminal script nor a
         // Processing Handler block claims them. User-facing: tell them which
         // recipe is unhandled and the two ways to fix it.
-        if (noHandler.isNotEmpty()) {
-            val summary = noHandler.take(3).joinToString(", ") { it.itemName }
-            val extra = if (noHandler.size > 3) " (+${noHandler.size - 3} more)" else ""
-            return Result(
-                ok = false,
-                reason = "No handler for: $summary$extra. Bind a Processing Handler block to the recipe, " +
-                    "or add a `network:handle(\"recipe\", ...)` call in a connected Terminal's script.",
-                peakSingleTypeCount = peakSingleType,
-                uniqueTypes = uniqueTypes.size
+        if (a.noHandler.isNotEmpty()) {
+            val summary = a.noHandler.take(3).joinToString(", ") { it.itemName }
+            val extra = if (a.noHandler.size > 3) " (+${a.noHandler.size - 3} more)" else ""
+            return fail(
+                "No handler for: $summary$extra. Bind a Processing Handler block to the recipe, " +
+                    "or add a `network:handle(\"recipe\", ...)` call in a connected Terminal's script."
             )
         }
 
-        if (uniqueTypes.size > cpu.bufferTypesCapacity) {
-            return Result(
-                ok = false,
-                reason = "Craft needs ${uniqueTypes.size} unique item types, CPU only holds ${cpu.bufferTypesCapacity}. Add more Buffer blocks or upgrade tiers.",
-                peakSingleTypeCount = peakSingleType,
-                uniqueTypes = uniqueTypes.size
+        if (a.uniqueTypes > bufferTypesCapacity) {
+            return fail("Craft needs ${a.uniqueTypes} unique item types, CPU only holds $bufferTypesCapacity. Add more Buffer blocks or upgrade tiers.")
+        }
+
+        if (a.peakBufferCount > bufferCapacity) {
+            return fail(
+                if (a.peakSingleTypeCount > bufferCapacity)
+                    "Craft requires up to ${a.peakSingleTypeCount} items of one type in buffer, CPU only holds $bufferCapacity. Upgrade Buffer tiers or add more blocks."
+                else
+                    "Craft needs up to ${a.peakBufferCount} items in buffer at once, CPU only holds $bufferCapacity. Add more Buffer blocks or upgrade tiers."
             )
         }
 
-        if (peakSingleType > cpu.bufferCapacity) {
-            return Result(
-                ok = false,
-                reason = "Craft requires up to $peakSingleType items of one type in buffer, CPU only holds ${cpu.bufferCapacity}. Upgrade Buffer tiers or add more blocks.",
-                peakSingleTypeCount = peakSingleType,
-                uniqueTypes = uniqueTypes.size
-            )
-        }
-
-        return Result(ok = true, peakSingleTypeCount = peakSingleType, uniqueTypes = uniqueTypes.size)
+        return Result(
+            ok = true,
+            peakSingleTypeCount = a.peakSingleTypeCount,
+            uniqueTypes = a.uniqueTypes,
+            peakBufferCount = a.peakBufferCount
+        )
     }
+
+    /** How many items the buffer may hold at its fullest. See the class comment. */
+    fun peakBufferCount(tree: CraftTreeBuilder.CraftTreeNode): Long = analyze(tree).peakBufferCount
 
     private const val MAX_LISTED = 4
 

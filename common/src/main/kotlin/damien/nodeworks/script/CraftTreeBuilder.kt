@@ -41,8 +41,15 @@ object CraftTreeBuilder {
         val resolvedInputs: List<damien.nodeworks.script.RecipeIngredient>? = null,
         /** For storage nodes: pull only stacks whose components equal [componentsPatch],
          *  so a plain Processing Set input never ends up with a renamed or otherwise
-         *  varied copy its step can't use. Instruction Set inputs take any variant. */
+         *  varied copy its step can't use. Instruction Set inputs take plain or only worn copies. */
         val exactVariant: Boolean = false,
+        /** For plain storage nodes: at most how many buffer types the pull may fill, one per
+         *  kind of copy it takes (plain, and each worn copy). Every other node fills one. */
+        val bufferTypes: Int = 1,
+        /** For craft and process nodes: how many of [count] are extra, made only because
+         *  a recipe yields whole batches. They stay in the buffer, the parent doesn't
+         *  use them. */
+        val surplus: Int = 0,
         /** Component patch identifying the requested variant. Empty for
          *  plain items (the common case). Carries through to the planner so
          *  Pull ops can filter storage by component, e.g. asking specifically
@@ -198,6 +205,7 @@ object CraftTreeBuilder {
                 resolvedRecipe = if (swapped) damien.nodeworks.card.InstructionSet.idsOf(concreteStacks) else null,
                 resolvedStacks = if (anyComponents) concreteStacks else null,
                 componentsPatch = componentsPatch,
+                surplus = actualCount - count,
             )
         }
 
@@ -249,8 +257,8 @@ object CraftTreeBuilder {
             val actualCount = batches * perBatch
 
             // With substitutions on, each input is first pinned to the concrete item this
-            // craft uses: a stocked or craftable tag member, or the stocked component
-            // variant. Everything downstream, pulls included, then works on those items.
+            // craft uses: a stocked or craftable tag member. Everything downstream, pulls
+            // included, then works on those items.
             val resolvedInputs = if (api.fuzzy) {
                 resolveProcessingInputs(api.inputs, level, snapshot, batches, reserved, visited, stock)
             } else null
@@ -280,6 +288,7 @@ object CraftTreeBuilder {
                 itemId, rootName, actualCount, source, api.name, resolvedBy, availableFromStorage, children,
                 resolvedInputs = resolvedInputs,
                 componentsPatch = rootPatch,
+                surplus = actualCount - count,
             )
         }
 
@@ -337,21 +346,62 @@ object CraftTreeBuilder {
             else stock.variant(ingId, ingredientPatch)
         val ingReserved = reserved[reservedKey] ?: 0
         val ingAvailable = maxOf(0, ingInStorage - ingReserved)
+        // A plain pull takes plain copies first, then worn copies, each kind a buffer type
+        // of its own, at most one type per copy. Pulls of one item share those kinds, so they are
+        // counted together: [kindsClaimedKey] holds how many copies earlier such pulls took,
+        // and each pull reports only the kinds it adds. The feasibility check counts the
+        // item's plain key once, plus every extra.
+        val kindsPull = componentsHash.isEmpty() && !exactVariant
+        val kindsClaimedKey = "$ingId@kinds"
+        val kindsClaimed = if (kindsPull) reserved[kindsClaimedKey] ?: 0 else 0
+        val anyPlainFree: Long
+        val anyOtherKinds: Int
+        if (kindsPull) {
+            var plain = 0L
+            var others = 0
+            for ((patch, n) in stock.variants(ingId)) {
+                if (patch.size() == 0) plain += n
+                else if (damien.nodeworks.script.BufferKey.isWorn(patch) &&
+                    damien.nodeworks.script.BufferKey.isPlainOrWorn(patch)) others++
+            }
+            // Plain copies other (exact processing) pulls claimed are not there for this one.
+            val otherPlainClaims = ((reserved[ingId] ?: 0) - kindsClaimed).coerceAtLeast(0)
+            anyPlainFree = (plain - otherPlainClaims).coerceAtLeast(0L)
+            anyOtherKinds = others
+        } else {
+            anyPlainFree = 0L
+            anyOtherKinds = 0
+        }
+        fun kindsFor(copies: Long): Int {
+            if (copies <= 0L) return 0
+            val rest = (copies - anyPlainFree).coerceAtLeast(0L)
+            return (if (anyPlainFree > 0L) 1 else 0) + minOf(rest, anyOtherKinds.toLong()).toInt()
+        }
+        fun anyTypes(taking: Int): Int {
+            if (!kindsPull) return 1
+            reserved[kindsClaimedKey] = kindsClaimed + taking
+            val before = kindsFor(kindsClaimed.toLong())
+            val after = kindsFor(kindsClaimed.toLong() + taking)
+            // The first pull's first kind is the plain key itself, later pulls add extras only.
+            return (if (before == 0) after else 1 + after - before).coerceAtLeast(1)
+        }
 
         return when {
             ingAvailable >= needed -> {
-                reserved[reservedKey] = ingReserved + needed
+                reserved[reservedKey] = (reserved[reservedKey] ?: 0) + needed
                 listOf(CraftTreeNode(
                     ingId, getItemName(ingId, ingredientPatch), needed, "storage", "", "storage", ingAvailable, emptyList(),
                     exactVariant = exactVariant,
+                    bufferTypes = anyTypes(needed),
                     componentsPatch = ingredientPatch,
                 ))
             }
             ingAvailable > 0 -> {
-                reserved[reservedKey] = ingReserved + ingAvailable
+                reserved[reservedKey] = (reserved[reservedKey] ?: 0) + ingAvailable
                 val fromStorage = CraftTreeNode(
                     ingId, getItemName(ingId, ingredientPatch), ingAvailable, "storage", "", "storage", ingAvailable, emptyList(),
                     exactVariant = exactVariant,
+                    bufferTypes = anyTypes(ingAvailable),
                     componentsPatch = ingredientPatch,
                 )
                 val toCraft = needed - ingAvailable
@@ -534,9 +584,9 @@ object CraftTreeBuilder {
 
     /** With substitutions on, the concrete item each Processing Set input uses for this
      *  craft, parallel to [inputs]. A tag input takes a member that is stocked, else one the
-     *  network can craft, else its example item. Any other input takes its most stocked
-     *  component variant, else the example. Picks reserve stock across slots so two slots
-     *  never count the same items. */
+     *  network can craft, else its example item. Any other input keeps its example. Data
+     *  variants are never picked, a copy with data is the player's own. Picks reserve
+     *  stock across slots so two slots never count the same items. */
     private fun resolveProcessingInputs(
         inputs: List<RecipeIngredient>,
         level: ServerLevel,
@@ -569,30 +619,12 @@ object CraftTreeBuilder {
             } else ingr.itemId
             val item = Identifier.tryParse(itemId)?.let { BuiltInRegistries.ITEM.getValue(it) }
                 ?: return@map ingr
-            // Then the variant: the example's own when it is stocked enough, else another
-            // that covers the whole demand, so the pull and the step agree on exactly which
-            // items to use. Short stock everywhere keeps the example, which may be craftable.
-            // A tag member other than the example starts from its plain form, tags are
-            // item-based.
-            val base = if (itemId == ingr.itemId) ingr.stack.copyWithCount(1) else ItemStack(item)
-            val baseHash = damien.nodeworks.script.BufferKey.componentsHash(base)
-            fun reservedKey(hash: String) = if (hash.isEmpty()) itemId else "$itemId#$hash"
-            val variants = stock.variants(itemId)
-            fun available(v: Pair<net.minecraft.core.component.DataComponentPatch, Long>): Int {
-                val key = reservedKey(damien.nodeworks.script.BufferKey.componentsHash(v.first))
-                val stocked = v.second.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
-                return maxOf(0, stocked - (reserved[key] ?: 0) - (local[key] ?: 0))
-            }
-            val baseVariant = variants.firstOrNull { damien.nodeworks.script.BufferKey.componentsHash(it.first) == baseHash }
-            val pick = if (baseVariant != null && available(baseVariant) >= needed) baseVariant
-                else variants.maxByOrNull { available(it) }?.takeIf { available(it) >= needed } ?: baseVariant
-            val hash = if (pick == null) baseHash else damien.nodeworks.script.BufferKey.componentsHash(pick.first)
-            local[reservedKey(hash)] = (local[reservedKey(hash)] ?: 0) + needed
-            when {
-                // Nothing stocked, keep the base so crafting or the missing report is by it.
-                pick == null || hash == baseHash -> if (itemId == ingr.itemId) ingr else RecipeIngredient(base, ingr.count)
-                else -> RecipeIngredient(ItemStack(item).apply { applyComponents(pick.first) }, ingr.count)
-            }
+            // Only the item is substituted, never its data: a stored enchanted or renamed copy
+            // is the player's own and stays in storage. A tag member other than the example
+            // starts from its plain form, tags are item-based.
+            val needs = if (itemId == ingr.itemId) ingr else RecipeIngredient(ItemStack(item), ingr.count)
+            local[itemId] = (local[itemId] ?: 0) + needed
+            needs
         }
     }
 
@@ -618,7 +650,9 @@ object CraftTreeBuilder {
             stock.byHash = byHash
             if (stock.total < 0L) {
                 var total = 0L
-                for ((_, count) in byHash.values) total += count
+                for ((patch, count) in byHash.values) {
+                    if (damien.nodeworks.script.BufferKey.isPlainOrWorn(patch)) total += count
+                }
                 stock.total = total
             }
             return byHash
@@ -627,7 +661,10 @@ object CraftTreeBuilder {
         fun variants(itemId: String): Collection<Pair<net.minecraft.core.component.DataComponentPatch, Long>> =
             variantsOf(itemId).values
 
-        /** Every variant of [itemId] together, saturating at Int.MAX_VALUE. */
+        /** Every copy of [itemId] a crafting step may use, plain or only worn, saturating
+         *  at Int.MAX_VALUE. Enchanted, renamed or otherwise changed copies are not
+         *  counted: the CPU leaves them alone, so counting them would plan a craft
+         *  around items it will never take. */
         fun plain(itemId: String): Int {
             val stock = byItem.getOrPut(itemId) { Stock() }
             if (stock.total < 0L) stock.total = countPlain(itemId)
@@ -639,9 +676,9 @@ object CraftTreeBuilder {
             return count.coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
         }
 
-        /** Every variant of [itemId] across the network, by item identity so a million slots
-         *  cost a million reference compares and no id strings. Shared storage reached through
-         *  several cards counts once. */
+        /** Every plain or worn copy of [itemId] across the network, by item identity so a
+         *  million slots cost a million reference compares and no id strings. Shared storage
+         *  reached through several cards counts once. */
         private fun countPlain(itemId: String): Long {
             val item = Identifier.tryParse(itemId)?.let { BuiltInRegistries.ITEM.getValue(it) } ?: return 0L
             var total = 0L
@@ -651,7 +688,9 @@ object CraftTreeBuilder {
                 if (!seen.add(cap.adjacentPos)) continue
                 val storage = NetworkStorageHelper.getStorage(level, card) ?: continue
                 total += try {
-                    PlatformServices.storage.countStacksByPredicate(storage) { it.item === item }
+                    PlatformServices.storage.countStacksByPredicate(storage) {
+                        it.item === item && damien.nodeworks.script.BufferKey.isPlainOrWorn(it)
+                    }
                 } catch (_: Exception) { 0L }
             }
             return total

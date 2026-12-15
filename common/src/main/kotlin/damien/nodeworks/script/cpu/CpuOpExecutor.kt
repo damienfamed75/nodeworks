@@ -444,42 +444,56 @@ class CpuOpExecutor(private val cpu: CraftingCoreBlockEntity) : CraftScheduler.O
         // both itemId AND hash. Without this filter a Strength Potion Pull
         // would pick up any first-found potion variant and the Process op's
         // feasibility check (which keys on the recipe's variant bucket) would
-        // fail. Plain Pulls (empty hash) fall back to the itemId-only filter.
+        // fail. Plain Pulls (empty hash) match by itemId, plain or worn copies only.
         val variantSensitive = op.componentsHash.isNotEmpty() || op.exactVariant
-        for (card in NetworkStorageHelper.getStorageCards(snapshot)) {
-            if (remaining <= 0L) break
-            val storage = NetworkStorageHelper.getStorage(lvl, card) ?: continue
-            val extractedStacks = if (variantSensitive) {
-                PlatformServices.storage.extractStacksByPredicate(storage, { stack ->
-                    val sid = BuiltInRegistries.ITEM.getKey(stack.item)?.toString()
-                    sid == op.itemId && damien.nodeworks.script.BufferKey.componentsHash(stack) == op.componentsHash
-                }, remaining)
-            } else {
-                PlatformServices.storage.extractItemStacksMatching(
-                    storage, { CardHandle.matchesFilter(it, op.itemId) }, remaining
-                )
-            }
-            for (stack in extractedStacks) {
-                if (stack.isEmpty) continue
-                val amount = stack.count.toLong()
-                // Read before the buffer takes the stack, an emptied stack reports nothing.
-                val pulledId = BuiltInRegistries.ITEM.getKey(stack.item)?.toString()
-                val pulledPatch = stack.componentsPatch
-                if (!cpu.addToBuffer(stack, amount)) {
-                    // Buffer refused, this shouldn't happen if feasibility passed,
-                    // but if it does, put the extracted back and fail cleanly.
-                    tryReturnToStorage(op.itemId, amount, lvl, snapshot)
-                    return CraftScheduler.OpResult.Failed(
-                        "Buffer refused $amount ${op.itemId} (full)"
-                    )
+        // Plain Pulls walk storage twice, plain copies first, so a worn copy (each its own
+        // buffer type) is only taken when the plain ones run out.
+        val passes = if (!variantSensitive) 2 else 1
+        for (pass in 0 until passes) {
+            for (card in NetworkStorageHelper.getStorageCards(snapshot)) {
+                if (remaining <= 0L) break
+                val storage = NetworkStorageHelper.getStorage(lvl, card) ?: continue
+                val extractedStacks = if (variantSensitive) {
+                    PlatformServices.storage.extractStacksByPredicate(storage, { stack ->
+                        val sid = BuiltInRegistries.ITEM.getKey(stack.item)?.toString()
+                        sid == op.itemId && damien.nodeworks.script.BufferKey.componentsHash(stack) == op.componentsHash
+                    }, remaining)
+                } else {
+                    // A plain Pull takes only plain or worn copies, the ones Execute can use.
+                    // An enchanted or renamed copy is the player's own and stays in storage.
+                    PlatformServices.storage.extractStacksByPredicate(storage, { stack ->
+                        damien.nodeworks.script.BufferKey.isPlainOrWorn(stack) &&
+                            (pass == 1 || stack.componentsPatch.size() == 0) &&
+                            BuiltInRegistries.ITEM.getKey(stack.item)?.toString()
+                                ?.let { CardHandle.matchesFilter(it, op.itemId) } == true
+                    }, remaining)
                 }
-                // The grid shows the pull at once instead of after the next poll.
-                if (pulledId != null) {
-                    val cache = cpu.scheduler.currentPlan?.let { cacheForPlan(lvl, it) }
-                    cache?.onExtracted(pulledId, !pulledPatch.isEmpty, amount, pulledPatch)
-                    cache?.onChannelDelta(card.channel, pulledId, pulledPatch, -amount)
+                for ((index, stack) in extractedStacks.withIndex()) {
+                    if (stack.isEmpty) continue
+                    val amount = stack.count.toLong()
+                    // Read before the buffer takes the stack, an emptied stack reports nothing.
+                    val pulledId = BuiltInRegistries.ITEM.getKey(stack.item)?.toString()
+                    val pulledPatch = stack.componentsPatch
+                    if (!cpu.addToBuffer(stack, amount)) {
+                        // Buffer refused, this shouldn't happen if feasibility passed,
+                        // but if it does, put this stack and every stack extracted with it
+                        // back, components and all, and fail cleanly.
+                        for (later in index until extractedStacks.size) {
+                            val rest = extractedStacks[later]
+                            if (!rest.isEmpty) tryReturnStackToStorage(rest, rest.count.toLong(), lvl, snapshot)
+                        }
+                        return CraftScheduler.OpResult.Failed(
+                            "Buffer refused $amount ${op.itemId} (full)"
+                        )
+                    }
+                    // The grid shows the pull at once instead of after the next poll.
+                    if (pulledId != null) {
+                        val cache = cpu.scheduler.currentPlan?.let { cacheForPlan(lvl, it) }
+                        cache?.onExtracted(pulledId, !pulledPatch.isEmpty, amount, pulledPatch)
+                        cache?.onChannelDelta(card.channel, pulledId, pulledPatch, -amount)
+                    }
+                    remaining -= amount
                 }
-                remaining -= amount
             }
         }
         return if (remaining == 0L) {
@@ -691,7 +705,7 @@ class CpuOpExecutor(private val cpu: CraftingCoreBlockEntity) : CraftScheduler.O
         for ((key, entry) in cpu.bufferState.contents()) {
             if (key.itemId != itemId || key.isPlain) continue
             val patch = entry.template.componentsPatch
-            if (patch.size() == 0 || !patch.entrySet().all { it.key == net.minecraft.core.component.DataComponents.DAMAGE }) continue
+            if (patch.size() == 0 || !damien.nodeworks.script.BufferKey.isPlainOrWorn(patch)) continue
             takeOne(key, itemId)?.let { return it to false }
         }
         return null
@@ -1774,32 +1788,6 @@ class CpuOpExecutor(private val cpu: CraftingCoreBlockEntity) : CraftScheduler.O
             val stack = template.copyWithCount(batch)
             val inserted = NetworkStorageHelper.insertItemStack(lvl, snapshot, stack, null)
             if (inserted == 0) {
-                net.minecraft.world.Containers.dropItemStack(
-                    lvl,
-                    cpu.blockPos.x + 0.5, cpu.blockPos.y + 1.0, cpu.blockPos.z + 0.5, stack
-                )
-                remaining -= batch.toLong()
-            } else {
-                remaining -= inserted.toLong()
-            }
-        }
-    }
-
-    private fun tryReturnToStorage(
-        itemId: String,
-        count: Long,
-        lvl: ServerLevel,
-        snapshot: damien.nodeworks.network.NetworkSnapshot
-    ) {
-        val id = Identifier.tryParse(itemId) ?: return
-        val item = BuiltInRegistries.ITEM.getValue(id) ?: return
-        var remaining = count
-        while (remaining > 0L) {
-            val batch = minOf(remaining, item.getDefaultMaxStackSize().toLong()).toInt()
-            val stack = ItemStack(item, batch)
-            val inserted = NetworkStorageHelper.insertItemStack(lvl, snapshot, stack, null)
-            if (inserted == 0) {
-                // Drop as item entity, better than deleting
                 net.minecraft.world.Containers.dropItemStack(
                     lvl,
                     cpu.blockPos.x + 0.5, cpu.blockPos.y + 1.0, cpu.blockPos.z + 0.5, stack
