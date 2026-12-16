@@ -860,6 +860,8 @@ class ProcessingSetScreen(
             if (mx in sx until sx + sw && my in sy until sy + sh) {
                 val max = (suggestionRows.size - SUGGEST_VISIBLE).coerceAtLeast(0)
                 suggestionScroll = (suggestionScroll - scrollY.toInt().coerceIn(-1, 1)).coerceIn(0, max)
+                // A highlight scrolled out of view is dropped, Enter never picks what can't be seen.
+                if (suggestionSelected !in suggestionScroll until suggestionScroll + SUGGEST_VISIBLE) suggestionSelected = -1
                 return true
             }
         }
@@ -915,8 +917,8 @@ class ProcessingSetScreen(
                 }
                 264 -> { if (suggestionsOpen()) moveSuggestionSelection(1); return true }  // Down
                 265 -> { if (suggestionsOpen()) moveSuggestionSelection(-1); return true }  // Up
-                258 -> {  // Tab completes the highlighted row, or the first one.
-                    if (suggestionsOpen()) acceptTag(suggestionRows[suggestionSelected.coerceAtLeast(0)])
+                258 -> {  // Tab completes the highlighted row, or the first one shown.
+                    if (suggestionsOpen()) acceptTag(suggestionRows[if (suggestionSelected >= 0) suggestionSelected else suggestionScroll])
                     return true
                 }
                 257, 335 -> {  // Enter takes the highlighted row, or keeps the typed text.

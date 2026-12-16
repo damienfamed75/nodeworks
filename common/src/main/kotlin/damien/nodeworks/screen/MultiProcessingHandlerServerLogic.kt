@@ -59,9 +59,9 @@ object MultiProcessingHandlerServerLogic {
             if (tag.isNotEmpty() && ProcessingHandlerServerLogic.tagClaimedBy(self, tag, snapshot) != null) self.setBoundTag("")
         } else {
             for (name in self.savedSetNames()) {
-                // A set out of storage keeps its place unless someone else owns it now.
-                val tag = snapshot.findProcessingApiByName(name)?.api?.recipeTag.orEmpty()
-                if (ProcessingHandlerServerLogic.claimedBy(level, self, name, snapshot, tag) != null) self.unbindSet(name)
+                // Only a script or another name binding outranks this one. A Handler that
+                // reaches the set by its tag gives way to it, as it did before the switch.
+                if (ProcessingHandlerServerLogic.claimedBy(level, self, name, snapshot) != null) self.unbindSet(name)
             }
         }
         self.setTagMode(enabled)
