@@ -196,7 +196,7 @@ object BlockProcessingHandler {
                 }
             }
             if (sent <= 0L && !lost && bank.allProbed && bank.machines.indices.none { bank.probeAt(it).hasStorage }) {
-                // No block behind the cards holds items at all (fluid tanks): route as one
+                // No card of any machine faces a block that holds items (fluid tanks): route as one
                 // pool, as before. Blocks that hold items but refuse an input are not told
                 // apart from full ones, a full machine can look locked to another item, and
                 // pooling then would split one batch across two machines. Such a setup waits,
@@ -254,7 +254,9 @@ object BlockProcessingHandler {
      * [cap]: most whole batches, up to the asked number, the machine has room for.
      * [priority]: the highest priority among its cards that take any of the inputs, so a
      * high-priority card on a side that refuses everything doesn't promote the machine.
-     * [hasStorage]: every input has a card facing a block that holds items.
+     * [hasStorage]: any of its cards faces a block that holds items. A machine whose items
+     * sit behind some faces only (a sided machine with a face switched off) is still one, and
+     * is never pooled with another, which could split a batch.
      */
     private class MachineProbe(val cap: Long, val priority: Int, val hasStorage: Boolean)
 
@@ -269,44 +271,58 @@ object BlockProcessingHandler {
         var best = maxBatches
         var priority: Int? = null
         var hasStorage = true
+        var anyStorage = false
         var anyTook = false
+        // Per input, the most one card took on its own: a bound that can't count one
+        // inventory twice, for backends the joint simulate can't place into (ME).
+        var singleCardBest = maxBatches
         for (slot in slots) {
             val need = slot.perBatch * maxBatches
             var capacity = 0L
             var storageSeen = false
+            var bestCard = 0L
             for (card in slot.cards) {
                 if (capacity >= need) break
                 val dest = NetworkStorageHelper.getStorage(level, card) ?: continue
                 storageSeen = true
+                anyStorage = true
                 val took = try {
                     simulateInsert(dest, slot.ingredient.stack, need - capacity)
                 } catch (_: Exception) { 0L }
                 if (took > 0L) {
                     capacity += took
+                    bestCard = maxOf(bestCard, took)
                     val p = (card.capability as? damien.nodeworks.card.StorageSideCapability)?.priority ?: 0
                     priority = maxOf(priority ?: p, p)
                 }
             }
             if (!storageSeen) hasStorage = false
+            singleCardBest = minOf(singleCardBest, bestCard / slot.perBatch)
             if (capacity > 0L) anyTook = true
             best = minOf(best, capacity / slot.perBatch)
         }
+        if (!hasStorage) best = 0L
         if (anyTook && hasStorage && (slots.size > 1 || slots.any { it.cards.size > 1 })) {
-            best = jointCap(level, slots, if (best > 0L) best else maxBatches)
+            val exact = booleanArrayOf(true)
+            best = jointCap(level, slots, if (best > 0L) best else maxBatches, exact)
+            // A card that couldn't join the simulation was asked on its own against storage
+            // the others' inserts never touched, so two cards on one ME endpoint can count its
+            // room twice. Keep to what one card per input takes then.
+            if (!exact[0] && slots.any { it.cards.size > 1 }) best = minOf(best, singleCardBest)
         }
-        return MachineProbe(best.coerceAtLeast(0L), priority ?: 0, hasStorage)
+        return MachineProbe(best.coerceAtLeast(0L), priority ?: 0, anyStorage)
     }
 
     /** Most whole batches, up to [upTo], the joint simulate fits. One simulate when not even
      *  one batch fits and two when all of [upTo] does, otherwise a binary search between. */
-    private fun jointCap(level: ServerLevel, slots: List<StepSlot>, upTo: Long): Long {
-        if (upTo <= 0L || !stepFits(level, slots, 1L)) return 0L
-        if (upTo == 1L || stepFits(level, slots, upTo)) return upTo
+    private fun jointCap(level: ServerLevel, slots: List<StepSlot>, upTo: Long, exact: BooleanArray): Long {
+        if (upTo <= 0L || !stepFits(level, slots, 1L, exact)) return 0L
+        if (upTo == 1L || stepFits(level, slots, upTo, exact)) return upTo
         var lo = 1L   // fits
         var hi = upTo // doesn't
         while (hi - lo > 1L) {
             val mid = lo + (hi - lo) / 2L
-            if (stepFits(level, slots, mid)) lo = mid else hi = mid
+            if (stepFits(level, slots, mid, exact)) lo = mid else hi = mid
         }
         return lo
     }
@@ -449,7 +465,13 @@ object BlockProcessingHandler {
      *  for one machine slot see each other even through two cards on the same machine. A
      *  card that can't join the simulation is asked on its own, which can read high, the
      *  real route still refuses cleanly then. */
-    private fun stepFits(level: ServerLevel, slots: List<StepSlot>, batches: Long): Boolean =
+    private fun stepFits(
+        level: ServerLevel,
+        slots: List<StepSlot>,
+        batches: Long,
+        /** Set to false when a card couldn't join the simulation and was asked on its own. */
+        exact: BooleanArray? = null,
+    ): Boolean =
         PlatformServices.storage.simulateInserts { sim ->
             for (slot in slots) {
                 var need = slot.perBatch * batches
@@ -459,7 +481,10 @@ object BlockProcessingHandler {
                     val dest = NetworkStorageHelper.getStorage(level, card) ?: continue
                     val stack = slot.ingredient.stack.copyWithCount(need.toInt())
                     val took = try {
-                        sim.insert(dest, stack) ?: simulateInsert(dest, stack, need)
+                        sim.insert(dest, stack) ?: run {
+                            exact?.set(0, false)
+                            simulateInsert(dest, stack, need)
+                        }
                     } catch (_: Exception) { 0L }
                     need -= took.coerceIn(0L, need)
                 }

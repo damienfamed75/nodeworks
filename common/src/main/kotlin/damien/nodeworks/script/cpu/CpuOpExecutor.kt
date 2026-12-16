@@ -1661,13 +1661,21 @@ class CpuOpExecutor(private val cpu: CraftingCoreBlockEntity) : CraftScheduler.O
         else inputs
         // The probe is an upper bound, it checks each input on its own. The call itself
         // sends whole batches a step at a time and stops at the first one that won't fit.
-        // When the probe sees no room, one batch still goes to the call: its simulate moves
-        // nothing on refusal and says whether the machine itself is full or the route failed.
-        val batches = BlockProcessingHandler.fittingBatches(apiMatch.api, handlerBE, remaining, probeInputs, channelKeys)
-            .coerceAtLeast(1L)
+        // When the probe sees no room the whole remainder still goes to the call: the probe
+        // reads low for a machine that takes one input only once another is in, and the
+        // call's joint simulate moves nothing on refusal, says whether the machine itself is
+        // full or the route failed, and spreads what fits over the machine bank.
+        val probed = BlockProcessingHandler.fittingBatches(apiMatch.api, handlerBE, remaining, probeInputs, channelKeys)
         // "Metadata: Any" moves the kinds of copy in the buffer, data and all.
-        val callInputs = dispatchInputs(op, apiMatch.api, inputs.map { it.count.toLong() * batches })
-            ?: return BlockProcessingHandler.InvokeResult.Retry("the buffer can't cover '${apiMatch.api.name}' from one kind of each input")
+        var batches = if (probed > 0L) probed else remaining
+        var callInputs = dispatchInputs(op, apiMatch.api, inputs.map { it.count.toLong() * batches })
+        if (callInputs == null && probed <= 0L && batches > 1L) {
+            batches = 1L
+            callInputs = dispatchInputs(op, apiMatch.api, inputs.map { it.count.toLong() })
+        }
+        if (callInputs == null) {
+            return BlockProcessingHandler.InvokeResult.Retry("the buffer can't cover '${apiMatch.api.name}' from one kind of each input")
+        }
         val sent = BlockProcessingHandler.invokeBatches(
             cpu = cpu,
             level = lvl,
