@@ -736,11 +736,11 @@ class NetworkInventoryCache(
         val terminals = apiStorage.remoteTerminalPositions ?: snapshot.terminalPositions
         if (PlatformServices.modState.findProcessingEngine(level, terminals, apiName, apiStorage.remoteDimension, api) != null) return true
         val handlerNetworkId = apiStorage.remoteNetworkId ?: snapshot.networkId
-        val pos = damien.nodeworks.script.cpu.BlockHandlerRegistry.find(handlerNetworkId, apiName) ?: return false
+        val pos = damien.nodeworks.script.cpu.BlockHandlerRegistry.find(handlerNetworkId, apiName, api.recipeTag) ?: return false
         val handlerLevel = apiStorage.remoteDimension?.let { level.server.getLevel(it) } ?: level
         if (!handlerLevel.isLoaded(pos)) return true
         val handler = handlerLevel.getBlockEntity(pos) as? damien.nodeworks.block.entity.ProcessingHandlerBlockEntity
-        return handler != null && handler.handles(apiName)
+        return handler != null && handler.handles(apiName, api.recipeTag)
     }
 
     /** Mark the variant identified by [template] as craftable in the front

@@ -98,6 +98,10 @@ Right-click to open. The GUI has:
   never used. When the copies differ too much for one handler call to take each
   input from a single kind, the CPU runs the recipe one batch per call.
 - **Clear All**: resets everything.
+- **Tag field**: an optional word such as `smelting` that groups this recipe
+  with others. A [Multi-Processing Handler](./multi_processing_handler.md#tags-mode)
+  in Tags mode handles every Set carrying its tag. Each Set has at most
+  one tag, empty means none. See [Recipe tags](#recipe-tags).
 
 Per-slot counts are adjusted by scrolling over a filled slot (scroll up +1,
 scroll down -1, scroll down at 1 clears).
@@ -121,6 +125,24 @@ chance per output. Mods that don't record one need the mark set by hand.
 > knows about (smelting / blasting / modded) is fair game. An input JEI shows several
 > items for, like the sand types in `#minecraft:smelts_to_glass`, is recorded as that
 > tag, so with Substitutions on the recipe uses whichever member you have or can craft.
+
+### Recipe tags
+
+Tags are your own words, written in lowercase letters, digits, `_` and `-`
+(`Smelting` is stored as `smelting`). While you type, the field suggests the
+tags already used on a network, so `sm` offers `smelting` and you don't have
+to spell it out. Pick one with the mouse, the arrow keys and Enter, or Tab.
+To start a new tag, type it and press **+**.
+
+The suggestions come from the network your
+<ItemLink id="portable_inventory_terminal" /> is linked to. Carry one in your
+inventory or its Curios slot, with a Link Crystal for a network in range. With
+none, a **?** next to the **+** says so, and you can still type any tag.
+Tags on Processing Sets in your inventory are suggested too, with or without a
+terminal, so a stack of new Sets can share a tag before any goes into storage.
+
+Changing a Set's tag doesn't change the recipe itself, so Handlers bound to the
+recipe keep it.
 
 ### Deploying it
 

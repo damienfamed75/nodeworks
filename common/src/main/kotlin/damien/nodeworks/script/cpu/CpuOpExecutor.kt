@@ -1157,11 +1157,11 @@ class CpuOpExecutor(private val cpu: CraftingCoreBlockEntity) : CraftScheduler.O
             val handlerNetworkId = apiMatch.apiStorage.remoteNetworkId ?: snapshot.networkId
             val handlerLevel = apiMatch.apiStorage.remoteDimension
                 ?.let { lvl.server.getLevel(it) } ?: lvl
-            val blockHandlerPos = BlockHandlerRegistry.find(handlerNetworkId, apiMatch.api.name)
+            val blockHandlerPos = BlockHandlerRegistry.find(handlerNetworkId, apiMatch.api.name, apiMatch.api.recipeTag)
             val handlerBE = blockHandlerPos?.let {
                 handlerLevel.getBlockEntity(it) as? damien.nodeworks.block.entity.ProcessingHandlerBlockEntity
             }
-            if (handlerBE != null && handlerBE.handles(apiMatch.api.name)) {
+            if (handlerBE != null && handlerBE.handles(apiMatch.api.name, apiMatch.api.recipeTag)) {
                 // [executeBlockHandler] still receives the cpu's level - it
                 // gets handed straight to [ProcessingJob] which uses it for
                 // cpu-side network re-discovery on stale-job recovery. The
@@ -1534,7 +1534,7 @@ class CpuOpExecutor(private val cpu: CraftingCoreBlockEntity) : CraftScheduler.O
             val resumedHere = cpu.opResumeInfo.any { (id, info) ->
                 info.heldHandler == null && id != op.id && id !in cpu.scheduler.completedOpIds &&
                     cpu.scheduler.currentPlan?.ops?.firstOrNull { it.id == id }
-                        .let { it is Operation.Process && handlerBE.handles(it.processingApiName) }
+                        .let { it is Operation.Process && handlerBE.handlesNamed(it.processingApiName) }
             }
             if (resumedHere || (holder != null && (holder.cpu != owner || holder.opId != op.id))) {
                 val now = (cpu.level as? ServerLevel)?.gameTime ?: 0L
@@ -1720,7 +1720,7 @@ class CpuOpExecutor(private val cpu: CraftingCoreBlockEntity) : CraftScheduler.O
         val apiMatch = snapshot.findProcessingApiByName(op.processingApiName)
         val handlerNetworkId = apiMatch?.apiStorage?.remoteNetworkId ?: snapshot.networkId
         val handlerLevel = apiMatch?.apiStorage?.remoteDimension?.let { lvl.server.getLevel(it) } ?: lvl
-        val pos = BlockHandlerRegistry.find(handlerNetworkId, op.processingApiName) ?: return null
+        val pos = BlockHandlerRegistry.find(handlerNetworkId, op.processingApiName, apiMatch?.api?.recipeTag.orEmpty()) ?: return null
         val handler = handlerLevel.getBlockEntity(pos) as? damien.nodeworks.block.entity.ProcessingHandlerBlockEntity ?: return null
         if (!handler.exclusiveUse) return null
         return handlerLevel to handler

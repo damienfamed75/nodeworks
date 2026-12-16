@@ -29,6 +29,13 @@ class MultiProcessingHandlerMenu(
      *  has not caught up yet. */
     var bound: List<String> = emptyList()
         private set
+    var tagMode: Boolean = false
+        private set
+    /** The server's tag at the last sync, the [bound] of tag mode. Empty for none. */
+    var boundTag: String = ""
+        private set
+    var tags: List<MultiProcessingHandlerOpenData.TagEntry> = emptyList()
+        private set
 
     /** Bumped on every sync so the screen rebuilds its rows only then. */
     var version: Int = 0
@@ -38,6 +45,9 @@ class MultiProcessingHandlerMenu(
         sets = data.sets
         maxSets = data.maxSets
         bound = data.bound
+        tagMode = data.tagMode
+        boundTag = data.boundTag
+        tags = data.tags
         version++
     }
 

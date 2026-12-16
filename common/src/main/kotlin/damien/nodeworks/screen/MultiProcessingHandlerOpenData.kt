@@ -1,5 +1,6 @@
 package damien.nodeworks.screen
 
+import damien.nodeworks.card.RecipeTags
 import net.minecraft.core.BlockPos
 import net.minecraft.network.FriendlyByteBuf
 import net.minecraft.network.codec.StreamCodec
@@ -17,16 +18,37 @@ data class MultiProcessingHandlerOpenData(
     val inputChannelId: Int,
     val outputChannelId: Int,
     val sets: List<SetEntry>,
+    val tagMode: Boolean = false,
+    /** The tag this Handler keeps for tag mode, whichever mode it is in. Empty for none. */
+    val boundTag: String = "",
+    val tags: List<TagEntry> = emptyList(),
 ) {
     /** One Processing Set on the parent network. [claimedBy] names what else handles
-     *  it, a script or another handler block, and is empty when it is free. */
-    data class SetEntry(val set: ProcessingHandlerOpenData.AvailableSet, val claimedBy: String)
+     *  it, a script or another handler block, and is empty when it is free. [recipeTag]
+     *  is the set's tag when the set sits in this network's own storage, empty for an
+     *  untagged set and for one an antenna brings in, which no tag here can reach. */
+    data class SetEntry(
+        val set: ProcessingHandlerOpenData.AvailableSet,
+        val claimedBy: String,
+        val recipeTag: String = "",
+    )
+
+    /** One recipe tag on the parent network: how many sets carry it, the first few of
+     *  their outputs to draw, and who else owns the tag, empty when nobody does. */
+    data class TagEntry(
+        val tag: String,
+        val setCount: Int,
+        val icons: List<net.minecraft.world.item.ItemStack>,
+        val claimedBy: String,
+    )
 
     companion object {
         /** Sets one open packet carries, each with up to twelve item stacks. A network
          *  with more shows the first this many. */
         const val MAX_SETS_ON_WIRE = 256
-        const val MAX_CLAIM = 64
+        const val MAX_CLAIM = 96
+        const val MAX_TAGS_ON_WIRE = 128
+        const val MAX_TAG_ICONS = 6
 
         val STREAM_CODEC: StreamCodec<FriendlyByteBuf, MultiProcessingHandlerOpenData> =
             object : StreamCodec<FriendlyByteBuf, MultiProcessingHandlerOpenData> {
@@ -43,9 +65,20 @@ data class MultiProcessingHandlerOpenData(
                     repeat(setCount) {
                         val set = ProcessingHandlerOpenData.decodeSet(buf)
                         val claimedBy = buf.readUtf(MAX_CLAIM)
-                        sets.add(SetEntry(set, claimedBy))
+                        sets.add(SetEntry(set, claimedBy, buf.readUtf(RecipeTags.MAX_LENGTH)))
                     }
-                    return MultiProcessingHandlerOpenData(pos, maxSets, bound, inputChannel, outputChannel, sets)
+                    val tagMode = buf.readBoolean()
+                    val boundTag = buf.readUtf(RecipeTags.MAX_LENGTH)
+                    val tagCount = buf.readVarInt().coerceIn(0, MAX_TAGS_ON_WIRE)
+                    val regBuf = buf as net.minecraft.network.RegistryFriendlyByteBuf
+                    val tags = List(tagCount) {
+                        val tag = buf.readUtf(RecipeTags.MAX_LENGTH)
+                        val setCount = buf.readVarInt()
+                        val iconCount = buf.readVarInt().coerceIn(0, MAX_TAG_ICONS)
+                        val icons = List(iconCount) { net.minecraft.world.item.ItemStack.OPTIONAL_STREAM_CODEC.decode(regBuf) }
+                        TagEntry(tag, setCount, icons, buf.readUtf(MAX_CLAIM))
+                    }
+                    return MultiProcessingHandlerOpenData(pos, maxSets, bound, inputChannel, outputChannel, sets, tagMode, boundTag, tags)
                 }
 
                 override fun encode(buf: FriendlyByteBuf, data: MultiProcessingHandlerOpenData) {
@@ -58,6 +91,20 @@ data class MultiProcessingHandlerOpenData(
                     buf.writeVarInt(data.sets.size.coerceAtMost(MAX_SETS_ON_WIRE))
                     for (entry in data.sets.take(MAX_SETS_ON_WIRE)) {
                         ProcessingHandlerOpenData.encodeSet(buf, entry.set)
+                        buf.writeUtf(entry.claimedBy, MAX_CLAIM)
+                        buf.writeUtf(entry.recipeTag, RecipeTags.MAX_LENGTH)
+                    }
+                    buf.writeBoolean(data.tagMode)
+                    buf.writeUtf(data.boundTag, RecipeTags.MAX_LENGTH)
+                    val tags = data.tags.take(MAX_TAGS_ON_WIRE)
+                    buf.writeVarInt(tags.size)
+                    val regBuf = buf as net.minecraft.network.RegistryFriendlyByteBuf
+                    for (entry in tags) {
+                        buf.writeUtf(entry.tag, RecipeTags.MAX_LENGTH)
+                        buf.writeVarInt(entry.setCount)
+                        val icons = entry.icons.take(MAX_TAG_ICONS)
+                        buf.writeVarInt(icons.size)
+                        for (icon in icons) net.minecraft.world.item.ItemStack.OPTIONAL_STREAM_CODEC.encode(regBuf, icon)
                         buf.writeUtf(entry.claimedBy, MAX_CLAIM)
                     }
                 }

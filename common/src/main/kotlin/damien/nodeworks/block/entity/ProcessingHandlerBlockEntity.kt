@@ -111,7 +111,25 @@ open class ProcessingHandlerBlockEntity(
     open fun boundSetNames(): List<String> =
         if (processingApiName.isEmpty()) emptyList() else listOf(processingApiName)
 
-    open fun handles(apiName: String): Boolean = apiName.isNotEmpty() && apiName == processingApiName
+    /** Whether this Handler runs the set [apiName], whose recipe tag is [recipeTag]. Only
+     *  a Multi-Processing Handler in tag mode reads the tag. */
+    open fun handles(apiName: String, recipeTag: String = ""): Boolean = apiName.isNotEmpty() && apiName == processingApiName
+
+    /** Recipe tags this Handler answers for: every set carrying one is its own, unless
+     *  another Handler is bound to that set by name. Empty except for a Multi-Processing
+     *  Handler in tag mode, which has at most one. */
+    open fun boundRecipeTags(): List<String> = emptyList()
+
+    /** [handles] for a set known only by name: a tag-mode Handler looks the set's tag up
+     *  on its parent network. For the rare caller that has no set at hand. */
+    fun handlesNamed(apiName: String): Boolean {
+        if (handles(apiName)) return true
+        if (boundRecipeTags().isEmpty()) return false
+        val serverLevel = level as? net.minecraft.server.level.ServerLevel ?: return false
+        val snapshot = damien.nodeworks.network.NetworkDiscovery.discoverNetwork(serverLevel, blockPos.relative(backFace), 20L)
+        val tag = snapshot.findProcessingApiByName(apiName)?.api?.recipeTag ?: return false
+        return handles(apiName, tag)
+    }
 
     /** False for a Handler whose binding is a list, so the single-set bind and
      *  channel paths below leave it alone even if a stale packet reaches them. */

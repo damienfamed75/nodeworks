@@ -25,6 +25,10 @@ object BlockHandlerRegistry {
      *  only networks that actually host a bound Handler get an entry. */
     private val byNetwork: MutableMap<UUID, MutableMap<String, BlockPos>> = HashMap()
 
+    /** networkId -> (recipe tag -> handler position), for Multi-Processing Handlers in
+     *  tag mode. A set bound by name always wins over one reached by its tag. */
+    private val tagsByNetwork: MutableMap<UUID, MutableMap<String, BlockPos>> = HashMap()
+
     /** Register or update a Handler at [handlerPos] on [networkId] bound to
      *  [apiName]. If another entry already exists for the same key it is
      *  replaced - the BE's bind logic + claim coordination is the gate that
@@ -51,20 +55,33 @@ object BlockHandlerRegistry {
      *  count of bound block handlers across all networks - tiny in practice. */
     @Synchronized
     fun unregisterByPos(handlerPos: BlockPos) {
-        val emptied = mutableListOf<UUID>()
-        for ((netId, inner) in byNetwork) {
-            inner.entries.removeIf { it.value == handlerPos }
-            if (inner.isEmpty()) emptied += netId
+        for (map in listOf(byNetwork, tagsByNetwork)) {
+            val emptied = mutableListOf<UUID>()
+            for ((netId, inner) in map) {
+                inner.entries.removeIf { it.value == handlerPos }
+                if (inner.isEmpty()) emptied += netId
+            }
+            for (netId in emptied) map.remove(netId)
         }
-        for (netId in emptied) byNetwork.remove(netId)
     }
 
-    /** Resolve the Handler bound to [apiName] on [networkId], or null when
-     *  no Handler claims that recipe on that network. */
+    /** Resolve the Handler for the set [apiName] tagged [recipeTag] on [networkId], or
+     *  null when none claims it. A Handler bound to the set itself comes first, then
+     *  one in tag mode that has the set's tag. Callers pass the set's tag whenever they
+     *  have the set, leaving it out finds only handlers bound by name. */
     @Synchronized
-    fun find(networkId: UUID?, apiName: String): BlockPos? {
+    fun find(networkId: UUID?, apiName: String, recipeTag: String = ""): BlockPos? {
         if (networkId == null) return null
-        return byNetwork[networkId]?.get(apiName)
+        byNetwork[networkId]?.get(apiName)?.let { return it }
+        if (recipeTag.isEmpty()) return null
+        return tagsByNetwork[networkId]?.get(recipeTag)
+    }
+
+    /** The tag-mode Handler that owns [recipeTag] on [networkId], or null. */
+    @Synchronized
+    fun findTag(networkId: UUID?, recipeTag: String): BlockPos? {
+        if (networkId == null || recipeTag.isEmpty()) return null
+        return tagsByNetwork[networkId]?.get(recipeTag)
     }
 
     /** Snapshot of every (apiName -> pos) entry on [networkId]. Returns an
@@ -81,6 +98,7 @@ object BlockHandlerRegistry {
     @Synchronized
     fun reset() {
         byNetwork.clear()
+        tagsByNetwork.clear()
     }
 
     /**
@@ -99,5 +117,8 @@ object BlockHandlerRegistry {
         unregisterByPos(pos)
         val netId = handler.networkId ?: return
         for (name in handler.boundSetNames()) register(netId, name, pos)
+        for (tag in handler.boundRecipeTags()) {
+            if (tag.isNotEmpty()) tagsByNetwork.getOrPut(netId) { HashMap() }[tag] = pos
+        }
     }
 }

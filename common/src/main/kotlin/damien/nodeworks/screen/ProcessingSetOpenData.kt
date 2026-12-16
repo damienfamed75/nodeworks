@@ -29,6 +29,10 @@ data class ProcessingSetOpenData(
     val fuzzy: Boolean,
     val serial: Boolean,
     val metadataAny: Boolean = false,
+    /** The set's recipe tag, empty for none. */
+    val recipeTag: String = "",
+    /** What the tag field's autocomplete offers, from the player's linked terminal. */
+    val tagSuggestions: RecipeTagSuggestions = RecipeTagSuggestions.NONE,
 ) {
     companion object {
         // Display name (cosmetic), no longer the handler key. 1024 chars is
@@ -73,7 +77,9 @@ data class ProcessingSetOpenData(
                 val fuzzy = buf.readBoolean()
                 val serial = buf.readBoolean()
                 val metadataAny = buf.readBoolean()
-                return ProcessingSetOpenData(name, inputs, inputSlots, outputs, outputSlots, timeout, fuzzy, serial, metadataAny)
+                val recipeTag = buf.readUtf(damien.nodeworks.card.RecipeTags.MAX_LENGTH)
+                val tagSuggestions = RecipeTagSuggestions.decode(buf)
+                return ProcessingSetOpenData(name, inputs, inputSlots, outputs, outputSlots, timeout, fuzzy, serial, metadataAny, recipeTag, tagSuggestions)
             }
 
             override fun encode(buf: FriendlyByteBuf, data: ProcessingSetOpenData) {
@@ -103,6 +109,8 @@ data class ProcessingSetOpenData(
                 buf.writeBoolean(data.fuzzy)
                 buf.writeBoolean(data.serial)
                 buf.writeBoolean(data.metadataAny)
+                buf.writeUtf(data.recipeTag, damien.nodeworks.card.RecipeTags.MAX_LENGTH)
+                RecipeTagSuggestions.encode(buf, data.tagSuggestions)
             }
         }
     }

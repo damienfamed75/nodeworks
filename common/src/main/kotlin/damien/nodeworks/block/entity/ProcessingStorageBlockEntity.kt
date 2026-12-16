@@ -106,7 +106,7 @@ class ProcessingStorageBlockEntity(
         // A set with no guaranteed output can't be counted on, so it isn't a recipe.
         if (outputs.none { !it.optional }) return null
         val name = ProcessingSet.computeRecipeId(stack, registries)
-        return ProcessingApiInfo(name, inputs, outputs, timeout, serial, fuzzy, metadataAny)
+        return ProcessingApiInfo(name, inputs, outputs, timeout, serial, fuzzy, metadataAny, recipeTag = ProcessingSet.getRecipeTag(stack))
     }
 
     /** All Processing Sets from this block plus every face-adjacent ProcessingStorage in the cluster. */
@@ -161,6 +161,9 @@ class ProcessingStorageBlockEntity(
         /** "Metadata: Any": [inputs] are already plain, and each matches any copy of its
          *  item in storage whatever data it carries. */
         val metadataAny: Boolean = false,
+        /** The player's tag for the set, empty for none. A Multi-Processing Handler in
+         *  tag mode handles every set whose tag it has. Not part of [name]. */
+        val recipeTag: String = "",
         /** Optional pre-computed `(itemId, count)` projections. Non-null only
          *  for fixtures built via [fromPairs] (unit tests, which can't touch
          *  [net.minecraft.core.registries.BuiltInRegistries] at runtime).

@@ -52,6 +52,10 @@ class ProcessingSetScreenHandler(
     var fuzzy: Boolean = false
     /** "Metadata: Any", see [ProcessingSet.isMetadataAny]. */
     var metadataAny: Boolean = false
+    /** The set's recipe tag, see [ProcessingSet.getRecipeTag]. Empty for none. */
+    var recipeTag: String = ""
+    /** Client only: the tag autocomplete's entries, sent with the open data. */
+    var openTagSuggestions: RecipeTagSuggestions = RecipeTagSuggestions.NONE
 
     /** Tag each input cell accepts any member of while [fuzzy] is on, null for exact. Set
      *  from a JEI transfer, cleared whenever the cell's item changes. By backing index. */
@@ -94,6 +98,8 @@ class ProcessingSetScreenHandler(
         const val INPUT_ROWS = 9
         const val OUTPUT_ROWS = 9
         const val VISIBLE_ROWS = 3
+        /** Top of the player inventory grid, below the recipe panel and its tag row. */
+        const val PLAYER_INV_Y = 155
         /** Backing sizes. Payload indices and the tag and optional arrays use these. */
         const val INPUT_SLOTS = INPUT_COLS * INPUT_ROWS
         const val OUTPUT_SLOTS = OUTPUT_ROWS
@@ -167,6 +173,7 @@ class ProcessingSetScreenHandler(
                 it.serial = ProcessingSet.isSerial(stack)
                 it.fuzzy = ProcessingSet.isFuzzy(stack)
                 it.metadataAny = ProcessingSet.isMetadataAny(stack)
+                it.recipeTag = ProcessingSet.getRecipeTag(stack)
                 for ((i, ingr) in inputs.withIndex()) {
                     val slot = inputSlots.getOrElse(i) { i }
                     if (slot in 0 until INPUT_SLOTS) it.inputTags[slot] = ingr.tag
@@ -211,6 +218,8 @@ class ProcessingSetScreenHandler(
                 it.serial = openData.serial
                 it.fuzzy = openData.fuzzy
                 it.metadataAny = openData.metadataAny
+                it.recipeTag = openData.recipeTag
+                it.openTagSuggestions = openData.tagSuggestions
                 for ((i, ingr) in openData.inputs.withIndex()) {
                     val slot = openData.inputSlots.getOrElse(i) { i }
                     if (slot in 0 until INPUT_SLOTS) it.inputTags[slot] = ingr.tag
@@ -270,11 +279,11 @@ class ProcessingSetScreenHandler(
         // at 140 to leave room for the crafting grid + recessed timeout/parallel panel.
         for (row in 0 until 3) {
             for (col in 0 until 9) {
-                addSlot(Slot(playerInventory, col + row * 9 + 9, 9 + col * 18, 137 + row * 18))
+                addSlot(Slot(playerInventory, col + row * 9 + 9, 9 + col * 18, PLAYER_INV_Y + row * 18))
             }
         }
         for (col in 0 until 9) {
-            addSlot(Slot(playerInventory, col, 9 + col * 18, 195))
+            addSlot(Slot(playerInventory, col, 9 + col * 18, PLAYER_INV_Y + 58))
         }
 
         addDataSlots(data)
@@ -518,6 +527,7 @@ class ProcessingSetScreenHandler(
                             outputPositions = outputSlots.toIntArray(),
                             registryAccess = registryAccess,
                             metadataAny = metadataAny,
+                            recipeTag = recipeTag,
                         )
                         stack.shrink(1)
                         if (!player.inventory.add(configured)) {
@@ -532,6 +542,7 @@ class ProcessingSetScreenHandler(
                             outputPositions = outputSlots.toIntArray(),
                             registryAccess = registryAccess,
                             metadataAny = metadataAny,
+                            recipeTag = recipeTag,
                         )
                     }
                 }

@@ -258,7 +258,7 @@ object CraftTreeBuilder {
             // the broadcast antenna's discovery.
             val handlerNetworkId = if (isSubnet) apiMatch.apiStorage.remoteNetworkId else snapshot.networkId
             val hasBlockHandler =
-                damien.nodeworks.script.cpu.BlockHandlerRegistry.find(handlerNetworkId, api.name) != null
+                damien.nodeworks.script.cpu.BlockHandlerRegistry.find(handlerNetworkId, api.name, api.recipeTag) != null
             val hasHandler = handlerEngine != null || hasBlockHandler
 
             // Processing APIs can yield >1 per batch (e.g. a smelting handler that produces
@@ -500,7 +500,7 @@ object CraftTreeBuilder {
                 match.apiStorage.remoteDimension,
                 api,
             ) != null
-            val hasBlockHandler = damien.nodeworks.script.cpu.BlockHandlerRegistry.find(handlerNetworkId, api.name) != null
+            val hasBlockHandler = damien.nodeworks.script.cpu.BlockHandlerRegistry.find(handlerNetworkId, api.name, api.recipeTag) != null
             var score = 0
             if (hasLuaHandler || hasBlockHandler) score += 10
             for (ingr in api.inputs) {
