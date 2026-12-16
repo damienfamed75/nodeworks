@@ -1031,7 +1031,8 @@ class CraftingCoreBlockEntity(
                 damien.nodeworks.script.ResumeScheduler.scheduler,
                 pending
             )
-            job.startPoll(getters)
+            // The saved coordinates name the machines, so these jobs share their collectors.
+            job.startPoll(getters, dimension = lvl.dimension(), readTargets = pendingPullTargets)
         }
     }
 

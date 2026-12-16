@@ -105,10 +105,14 @@ scroll down -1, scroll down at 1 clears).
 Right-click a filled output slot with an empty cursor to mark it **optional**
 (shown by a `?` badge). Use it for chance by-products, like a sag mill's bonus
 dusts. A job only waits for the guaranteed outputs. Optional ones go straight
-to network storage whenever they show up, up to the set count. If the bonus is
-an extra copy of the main output, the extra made in the same tick counts as
-the bonus. The CPU never plans a craft for an optional output, so every set
+to network storage whenever they show up. If the bonus is an extra copy of the
+main output, every copy counts toward the guaranteed count first and the rest go
+to storage. The CPU never plans a craft for an optional output, so every set
 keeps at least one guaranteed output. The editor won't mark the last one.
+
+Crafts whose outputs come out of the same block, from one CPU or several, never
+take each other's outputs. Whatever comes out of that block is shared between them,
+oldest craft first, and anything none of them needs goes to network storage.
 
 JEI's (+) marks chance outputs for you when the mod's recipe records a
 chance per output. Mods that don't record one need the mark set by hand.

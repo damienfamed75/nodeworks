@@ -1803,11 +1803,15 @@ class CpuOpExecutor(private val cpu: CraftingCoreBlockEntity) : CraftScheduler.O
         // A target the handler limited to some slots stays limited to them.
         val getters = ProcessingJob.targetGetters(targetLevel, info.pullTargets, null, info.pullSlots)
         cpu.setCrafting(true, outputItemId.substringAfter(':').replace('_', ' '))
-        // No pull targets keeps the greedy paths off for a resumed job, but the machines
-        // still mark it busy so an op waiting for room there doesn't use up its retries.
+        // No pull targets: the resume record is already on disk. The saved targets still
+        // join the machines' collectors and mark them busy, so an op waiting for room
+        // there doesn't use up its retries.
         resumeJob.startPoll(
             getters,
+            dimension = targetLevel.dimension(),
             machines = info.pullTargets.map { net.minecraft.core.GlobalPos.of(targetLevel.dimension(), it.first) }.toSet(),
+            readTargets = info.pullTargets,
+            readSlots = info.pullSlots,
         )
 
         // If startPoll completed synchronously (items already waiting in the machine when
@@ -1841,6 +1845,10 @@ class CpuOpExecutor(private val cpu: CraftingCoreBlockEntity) : CraftScheduler.O
             state.scheduler.removePendingJob(pull)
         }
         state.processingJob.invocationPulls.clear()
+        // Its polls are gone, so it stops taking outputs. A retried call joins again. A
+        // pull that already completed left a drain for a call that never ran, drop it.
+        state.processingJob.withdraw()
+        state.processingJob.revokeDrains()
     }
 
     /** Back off and retry when neither a Lua nor a block handler is yet

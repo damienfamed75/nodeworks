@@ -39,6 +39,8 @@ object ResumeScheduler {
     private fun clearKeepingClock() {
         val now = scheduler.currentTick
         scheduler.clear()
+        // The collectors' polls were on that scheduler, they go with it.
+        OutputCollectors.clear()
         scheduler.initialize(now)
         initialized = false
     }

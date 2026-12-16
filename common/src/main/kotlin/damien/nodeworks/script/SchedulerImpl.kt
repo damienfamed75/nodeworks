@@ -40,13 +40,7 @@ class SchedulerImpl(
         var timeoutAt: Long = Long.MAX_VALUE,
         var onComplete: ((Boolean) -> Unit)? = null,
         var label: String = "",
-        /** Machines (packed BlockPos) this job pulls from, for contention checks:
-         *  greedy behaviors (surplus vacuuming, the post-completion sweep) stand
-         *  down while another ACTIVE job shares a target, so they can never starve
-         *  a successor craft on the same machine. Empty = unknown targets, which
-         *  never counts as sole ownership. */
-        val targets: Set<Long> = emptySet(),
-        /** Passive jobs (sweeps) never count as contention themselves. */
+        /** Passive jobs never mark their machines busy. */
         val passive: Boolean = false,
         /** Machines this job waits on, with their dimension. Unlike [targets] this is set
          *  on resumed jobs too: it only tells a full machine apart from a busy one. */
@@ -130,17 +124,6 @@ class SchedulerImpl(
         pendingJobs.add(job)
     }
 
-    /** True while any ACTIVE (non-passive) pending job other than those in
-     *  [excluding] pulls from one of [targets]. The greedy paths (surplus
-     *  vacuuming, sweeps) stand down while this holds. */
-    fun hasActiveJobOnTargets(targets: Set<Long>, excluding: Collection<PendingJob> = emptyList()): Boolean {
-        if (targets.isEmpty()) return false
-        for (job in pendingJobs) {
-            if (job.passive || excluding.any { it === job }) continue
-            if (job.targets.any(targets::contains)) return true
-        }
-        return false
-    }
 
     /** True while any active (non-passive) pending job waits on one of [machines], so a
      *  machine with no room is busy with work that will leave it, not stuck. */

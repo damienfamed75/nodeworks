@@ -7,31 +7,13 @@ import net.minecraft.server.level.ServerLevel
 import org.luaj.vm2.*
 import org.luaj.vm2.lib.*
 
-/** Shortest a machine must be quiet before a job short on a guaranteed output borrows a
- *  bonus copy back from storage, see [ProcessingJob.borrowShortfall]. The wait follows the
- *  machine's own pace and has no ceiling, a slow machine is never judged early. */
-private const val MIN_QUIET_TICKS = 20L
-
-/** Extra items past the declared counts one poll may vacuum from a machine the job
- *  SOLELY owns, so bonus-multiplied outputs (a SAG mill with grinding balls) keep
- *  the output slots clear instead of stalling the machine. A cap, not a target:
- *  it keeps a pull aimed at an unbounded storage (an ME interface as the
- *  "machine") from churning that storage's whole stock through the split. */
-private const val SURPLUS_HEADROOM = 64L
-
-/** The post-completion sweep's bounds: its hard lifetime, how often it polls, and
- *  the most of each output type it may take overall, so a sweep against a
- *  network-backed target can never drain more than the tail a machine could
- *  plausibly still owe. */
-private const val SWEEP_MAX_TICKS = 300L
-private const val SWEEP_POLL_INTERVAL = 2L
-private const val SWEEP_MAX_PER_TYPE = 256L
-
 /**
  * Represents a processing job context passed as the first argument to handler functions.
  *
- * job:pull(card, ...) checks if outputs are available. If ready, extracts atomically
- * into the CPU buffer and signals completion. If not, registers a pending poll on the scheduler.
+ * job:pull(card, ...) joins the [OutputCollector] of each machine the cards read. The
+ * collectors take the outputs out and hand this job its share, into the CPU buffer, and
+ * the job completes once every guaranteed count is in. Its poll on the scheduler only
+ * watches for that, and for its timeout.
  *
  * Items stay in the CPU buffer, the caller (releaseCraftResult / finishCrafting) is
  * responsible for flushing them to network storage and releasing the CPU.
@@ -96,55 +78,9 @@ class ProcessingJob(
      *  the craft is never held up by luck. */
     private val optional: MutableList<OutputState> = merged(optional = true)
 
-    /** One item the job collects, with its guaranteed and optional sides together. A bonus
-     *  copy of the main output (an 80% chance of a second dust) shares the guaranteed one's
-     *  group, and the two are told apart per poll: the machine makes an operation's outputs
-     *  in one tick, so a poll finding more than the guaranteed count per operation found
-     *  the bonus too. [perOpRequired] and [perOpOptional] are the per-operation counts. */
-    private class Group(
-        val required: OutputState?,
-        val optional: OutputState?,
-        val perOpRequired: Long,
-        val perOpOptional: Long,
-    ) {
-        /** Bonus copies of the guaranteed item already sent to storage. */
-        var optionalSent: Long = 0L
-    }
-
-    private val groups: List<Group> = run {
-        val keys = LinkedHashSet<damien.nodeworks.script.BufferKey.Key>()
-        for ((ingr, _) in declaredOutputs) keys += ingr.bufferKey()
-        keys.map { key ->
-            val match: (OutputState) -> Boolean = { it.itemId == key.itemId && it.componentsHash == key.componentsHash }
-            val perOp: (Boolean) -> Long = { opt ->
-                declaredOutputs.filter { it.first.optional == opt && it.first.bufferKey() == key }.sumOf { it.first.count.toLong() }
-            }
-            Group(remaining.firstOrNull(match), optional.firstOrNull(match), perOp(false), perOp(true))
-        }
-    }
     private val startGeneration = cpu.jobGeneration
 
-    /** Last tick anything was collected, guaranteed or optional. Starts at the job's
-     *  start, so the wait for the first output counts as the first gap. */
-    private var lastProgressTick: Long = scheduler.currentTick
-
-    /** Longest gap seen between this machine's outputs, the start to the first output
-     *  included since that is about one operation. Twice this is how long it must be
-     *  quiet before the job treats it as finished, whatever its speed. */
-    private var maxGapTicks: Long = 0L
-
-    /** Last tick a borrow-back was attempted, so a failed one isn't retried every tick. */
-    private var lastBorrowTick: Long = Long.MIN_VALUE
-
-    private val quietTicks: Long get() = maxOf(MIN_QUIET_TICKS, 2L * maxGapTicks)
-
-    private fun noteProgress() {
-        val now = scheduler.currentTick
-        maxGapTicks = maxOf(maxGapTicks, now - lastProgressTick)
-        lastProgressTick = now
-    }
-
-    /** When the pending poll times out, so an optional wait never runs into it. */
+    /** When the pending poll times out. */
     private var deadlineTick: Long = Long.MAX_VALUE
 
     /** Pulls registered during the most recent handler invocation. The CPU reads this
@@ -163,11 +99,25 @@ class ProcessingJob(
     /** Slot limit of each pull target, see [CraftingCoreBlockEntity.OpResumeInfo.pullSlots]. */
     private var pullSlots: List<Set<Int>?> = emptyList()
 
-    /** The machines this job pulls from (packed BlockPos), captured at pull time.
-     *  Drives the sole-ownership check for the greedy paths (surplus vacuuming and
-     *  the post-completion sweep). Empty on the resume path, which disables both:
-     *  exactly the pre-sweep behavior. */
-    private var activeTargets: Set<Long> = emptySet()
+    /** The collectors this job has joined, one per output block it pulls from. */
+    private val collectors: MutableList<OutputCollector> = mutableListOf()
+
+    /** Collectors that took a drain from this job when it completed, see [revokeDrains]. */
+    private val drainedAt: MutableList<OutputCollector> = mutableListOf()
+
+    /** Polls of this job still on the scheduler. A collector drops a job with none left. */
+    private var livePolls = 0
+    internal val hasLivePoll: Boolean get() = livePolls > 0
+
+    /** Set once every guaranteed output is in and the completion has run. */
+    private var finished = false
+
+    /** Something came in since the resume record was last written. */
+    private var progressUnsaved = false
+
+    /** Network of the CPU, looked up once per tick at most, for outputs bound for storage. */
+    private var networkCache: damien.nodeworks.network.NetworkSnapshot? = null
+    private var networkCacheTick = Long.MIN_VALUE
 
     /** Called by the CPU at the start of each handler invocation so the pull list
      *  only reflects *this* invocation's registrations (not previous attempts). */
@@ -234,19 +184,18 @@ class ProcessingJob(
                     }
                 }
                 if (getters.isEmpty()) throw LuaError("job:pull() requires at least one card argument")
-                activeTargets = pullTargets.map { it.first.asLong() }.toSet()
                 pullSlots = if (targetSlots.all { it == null }) emptyList() else targetSlots
                 // The cards were checked as the handler got them. From here on read the
                 // machines straight from where they are, the way a resumed job does: the
                 // card handles look themselves up through the terminal's network, which
                 // finds nothing once the terminal's chunk unloads, and that would fail a
                 // craft whose CPU and machines are still running.
-                val pollGetters = if (pullTargets.size == getters.size && pullDimension != null)
-                    targetGetters(level, pullTargets, pullDimension, pullSlots)
-                else getters
+                val known = pullTargets.size == getters.size && pullDimension != null
+                val pollGetters = if (known) targetGetters(level, pullTargets, pullDimension, pullSlots) else getters
 
-                // Try immediate extraction
-                if (tryExtract(pollGetters)) {
+                // Join the machines' collectors, which hand over what is already waiting.
+                joinCollectors(pollGetters, if (known) pullTargets else emptyList(), pullDimension, pullSlots, resumed = false)
+                if (pollOnce()) {
                     pendingResult.complete(true)
                     return LuaValue.TRUE
                 }
@@ -263,20 +212,8 @@ class ProcessingJob(
                     cpu.setOpResume(opId, resumeInfo(pullTargets))
                 }
 
-                // Register for polling each tick
-                val timeoutTicks = if (api.timeout > 0) api.timeout.toLong() else 6000L
-                deadlineTick = scheduler.currentTick + timeoutTicks
-                val pending = SchedulerImpl.PendingJob(
-                    pollFn = { tryExtract(pollGetters) },
-                    timeoutAt = scheduler.currentTick + timeoutTicks,
-                    onComplete = { success -> pendingResult.complete(success) },
-                    label = "pull:${api.name}",
-                    targets = activeTargets,
-                    machines = machinesOf(pullTargets, pullDimension ?: level.dimension()),
-                )
-                scheduler.addPendingJob(pending)
+                val pending = registerPoll("pull:${api.name}", machinesOf(pullTargets, pullDimension ?: level.dimension()))
                 invocationPulls.add(pending)
-                pulls.add(pending)
 
                 return LuaValue.NIL
             }
@@ -304,8 +241,6 @@ class ProcessingJob(
         if (cpu.isFormed) return false
         if (deadlineTick != Long.MAX_VALUE) deadlineTick++
         for (pull in pulls) if (pull.timeoutAt != Long.MAX_VALUE) pull.timeoutAt++
-        lastProgressTick++
-        lastBorrowTick++
         return true
     }
 
@@ -317,245 +252,235 @@ class ProcessingJob(
         if (!cpu.addToBuffer(stack, n)) cpu.addToBufferForced(stack, n, networkFull)
     }
 
-    /**
-     * Incremental: each poll grabs whatever's currently available for each declared output
-     * and decrements the remaining count. Only returns true (job complete) once every
-     * guaranteed count has been fully collected. For a 4-ingot smelt on a furnace that emits
-     * one ingot every few seconds, this means we pull each ingot as it arrives instead of
-     * waiting for all 4 to pile up and blocking subsequent smelts. Optional outputs found
-     * along the way go to network storage and never hold the job up.
-     */
-    private fun tryExtract(getters: List<CardHandle.StorageGetter>): Boolean {
-        if (holdWhileUnformed()) return false
-        val stale = isStale
-        var snapshot: damien.nodeworks.network.NetworkSnapshot? =
-            if (stale) damien.nodeworks.network.NetworkDiscovery.discoverNetwork(level, cpu.blockPos) else null
-        fun network(): damien.nodeworks.network.NetworkSnapshot =
-            snapshot ?: damien.nodeworks.network.NetworkDiscovery.discoverNetwork(level, cpu.blockPos).also { snapshot = it }
+    // =====================================================================
+    // Collector side: what the machines' collectors ask of this job
+    // =====================================================================
 
-        // Sole ownership of the pulled machines (no other active pull shares one)
-        // unlocks the greedy paths: vacuuming bonus-multiplied surplus past the
-        // declared counts, and the post-completion sweep. Contended machines keep
-        // the capped behavior so concurrent pulls can never eat each other's share.
-        val soleOwner = activeTargets.isNotEmpty() && !scheduler.hasActiveJobOnTargets(activeTargets, pulls)
-
-        for (group in groups) {
-            val required = group.required?.takeIf { it.amount > 0L }
-            val optional = if (stale) null else group.optional?.takeIf { it.amount > 0L }
-            if (required == null && optional == null) continue
-            val reqLeft = required?.amount ?: 0L
-            val optLeft = optional?.amount ?: 0L
-            val state = required ?: optional!!
-            // Variant-aware filter: pull only stacks whose itemId AND
-            // componentsHash match the declared output. Without this a
-            // poison potion sitting in the output card would satisfy a
-            // strength-potion output because both share `minecraft:potion`.
-            val stackFilter: (net.minecraft.world.item.ItemStack) -> Boolean = { stack ->
-                val sid = net.minecraft.core.registries.BuiltInRegistries.ITEM.getKey(stack.item)?.toString()
-                sid == state.itemId &&
-                    damien.nodeworks.script.BufferKey.componentsHash(stack) == state.componentsHash
+    /** Join the collector of each block [getters] read outputs from. [targets] are what
+     *  they read, by index, empty when unknown: such a reader gets a collector of its own.
+     *  [resumed] marks a job rebuilt from a save. */
+    private fun joinCollectors(
+        getters: List<CardHandle.StorageGetter>,
+        targets: List<Pair<net.minecraft.core.BlockPos, net.minecraft.core.Direction>>,
+        dimension: net.minecraft.resources.ResourceKey<net.minecraft.world.level.Level>?,
+        slots: List<Set<Int>?>,
+        resumed: Boolean,
+    ) {
+        val dim = dimension ?: level.dimension()
+        val readers = getters.mapIndexed { i, getter ->
+            val target = targets.getOrNull(i)
+            if (target == null || targets.size != getters.size) {
+                OutputCollectors.Reader(null, getter, getter)
+            } else {
+                OutputCollectors.Reader(
+                    net.minecraft.core.GlobalPos.of(dim, target.first),
+                    target.second to slots.getOrNull(i),
+                    getter,
+                )
             }
-            var want = reqLeft + optLeft + (if (soleOwner) SURPLUS_HEADROOM else 0L)
-            val found = ArrayList<Pair<net.minecraft.world.item.ItemStack, damien.nodeworks.platform.ItemStorageHandle>>()
-            for (getter in getters) {
-                if (want <= 0L) break
-                val storage = getter.getStorage() ?: continue
-                val extracted = try {
-                    PlatformServices.storage.extractStacksByPredicate(storage, stackFilter, want)
-                } catch (_: Exception) { emptyList() }
-                for (stack in extracted) {
-                    if (stack.isEmpty) continue
-                    want -= stack.count.toLong()
-                    found += stack to storage
-                }
-            }
-            val k = found.sumOf { it.first.count.toLong() }
-            if (k <= 0L) continue
-            noteProgress()
-
-            // Split this poll's haul (see [OutputSplit]): guaranteed copies stay
-            // with the craft, declared optionals AND any surplus past both counts
-            // (bonus multipliers, grinding balls) go to network storage, keeping
-            // the machine's output slots clear so it never stalls full.
-            val split = OutputSplit.compute(k, reqLeft, optLeft, group.perOpRequired, group.perOpOptional)
-            val toRequired = split.toRequired
-            val toOptional = split.toOptional
-            var keep = toRequired
-            for ((stack, source) in found) {
-                val amount = stack.count.toLong()
-                val kept = minOf(amount, keep)
-                keep -= kept
-                if (kept > 0L) {
-                    val part = stack.copyWithCount(kept.toInt())
-                    if (stale) {
-                        // Stale-recovery path: the CPU's job context outlived the
-                        // network it was on, so we route the recovered stack back
-                        // into the live network as-is (components preserved).
-                        NetworkStorageHelper.insertItemStack(level, network(), part, null)
-                    } else {
-                        holdInBuffer(part, kept, networkFull = false)
-                    }
-                }
-                if (amount > kept) routeOptional(stack.copyWithCount((amount - kept).toInt()), network(), source)
-            }
-            required?.let { it.amount = reqLeft - toRequired }
-            optional?.let { it.amount = optLeft - toOptional }
-            if (required != null && optional != null) group.optionalSent += toOptional
         }
-        remaining.removeAll { it.amount <= 0L }
+        OutputCollectors.join(this, scheduler, readers, resumed) { c ->
+            if (collectors.none { it === c }) collectors += c
+        }
+    }
 
-        if (remaining.isEmpty() || (!stale && borrowShortfall(::network))) {
+    /** Leave every collector. A later `job:pull` on the same job joins again. Only a
+     *  job that [completed] lets its collectors drain the late copies it leaves behind. */
+    fun withdraw(completed: Boolean = false) {
+        for (c in collectors) c.leave(this, completed)
+        if (completed) drainedAt += collectors
+        collectors.clear()
+    }
+
+    /** Drop the drains this job left on completing: its handler call was rejected after
+     *  `job:pull` already found every output, so it never really ran. */
+    fun revokeDrains() {
+        for (c in drainedAt) c.revokeDrain(this)
+        drainedAt.clear()
+    }
+
+    /** How this job takes its share right now, null once it takes nothing more: done,
+     *  or its CPU is gone. */
+    internal fun allocationMode(): OutputAllocation.Mode? = when {
+        finished || cpu.isRemoved -> null
+        !cpu.isFormed -> OutputAllocation.Mode.PAUSED
+        isStale -> OutputAllocation.Mode.STALE
+        else -> OutputAllocation.Mode.LIVE
+    }
+
+    internal val cpuRemoved: Boolean get() = cpu.isRemoved
+
+    /** True when [other] runs on the same CPU, so their late copies go to one network. */
+    internal fun sameCpu(other: ProcessingJob): Boolean = cpu === other.cpu
+
+    /** Every output type the set declares, guaranteed or optional, with a template. */
+    private val declaredTypes: Map<BufferKey.Key, net.minecraft.world.item.ItemStack> by lazy {
+        val out = LinkedHashMap<BufferKey.Key, net.minecraft.world.item.ItemStack>()
+        for ((ingr, _) in declaredOutputs) out.putIfAbsent(ingr.bufferKey(), ingr.stack.copyWithCount(1))
+        out
+    }
+
+    internal fun outputTypes(): Map<BufferKey.Key, net.minecraft.world.item.ItemStack> = declaredTypes
+
+    private fun stateFor(list: List<OutputState>, type: BufferKey.Key): OutputState? =
+        list.firstOrNull { it.itemId == type.itemId && it.componentsHash == type.componentsHash }
+
+    internal fun requiredLeft(type: BufferKey.Key): Long = stateFor(remaining, type)?.amount?.coerceAtLeast(0L) ?: 0L
+
+    internal fun optionalLeft(type: BufferKey.Key): Long =
+        if (isStale) 0L else stateFor(optional, type)?.amount?.coerceAtLeast(0L) ?: 0L
+
+    /** A guaranteed copy for this job. Into the buffer, or for a stale job, whose craft
+     *  is gone, into network storage, back into [source] if storage is full, and only into
+     *  the buffer if the machine won't take it back either. */
+    internal fun takeRequired(stack: net.minecraft.world.item.ItemStack, source: damien.nodeworks.platform.ItemStorageHandle) {
+        val n = stack.count.toLong()
+        if (n <= 0L) return
+        // Allocation never hands a job more than it is owed, but a copy with nowhere to go
+        // still goes to storage rather than vanish.
+        val state = stateFor(remaining, BufferKey.Key(stack.itemIdString(), BufferKey.componentsHash(stack)))
+            ?: return routeOptional(stack)
+        state.amount -= n
+        progressUnsaved = true
+        if (!isStale) {
+            holdInBuffer(stack, n, networkFull = false)
+            return
+        }
+        val left = stack.count - insertIntoNetwork(stack)
+        if (left <= 0) return
+        val back = stack.copyWithCount(left)
+        val returned = try {
+            PlatformServices.storage.insertItemStack(source, back)
+        } catch (_: Exception) { 0 }
+        if (returned < left) forceIntoBuffer(back.copyWithCount(left - returned))
+    }
+
+    /** An optional copy this job may take: to network storage, counted against its budget. */
+    internal fun takeOptional(stack: net.minecraft.world.item.ItemStack) {
+        val n = stack.count.toLong()
+        if (n <= 0L) return
+        stateFor(optional, BufferKey.Key(stack.itemIdString(), BufferKey.componentsHash(stack)))?.let {
+            it.amount -= n
+            progressUnsaved = true
+        }
+        routeOptional(stack)
+    }
+
+    /** Copies past what every job is owed, routed through this job's network. */
+    internal fun takeSurplus(stack: net.minecraft.world.item.ItemStack) = routeOptional(stack)
+
+    internal fun insertIntoNetwork(stack: net.minecraft.world.item.ItemStack): Int =
+        NetworkStorageHelper.insertItemStack(level, network(), stack, null)
+
+    internal fun forceIntoBuffer(stack: net.minecraft.world.item.ItemStack) {
+        if (!stack.isEmpty) cpu.addToBufferForced(stack, stack.count.toLong(), true)
+    }
+
+    private fun network(): damien.nodeworks.network.NetworkSnapshot {
+        val now = scheduler.currentTick
+        networkCache?.takeIf { networkCacheTick == now }?.let { return it }
+        return damien.nodeworks.network.NetworkDiscovery.discoverNetwork(level, cpu.blockPos).also {
+            networkCache = it
+            networkCacheTick = now
+        }
+    }
+
+    private fun net.minecraft.world.item.ItemStack.itemIdString(): String =
+        net.minecraft.core.registries.BuiltInRegistries.ITEM.getKey(item).toString()
+
+    // =====================================================================
+    // Completion
+    // =====================================================================
+
+    /** One poll of this job: true once every guaranteed output is in. The collectors do
+     *  the taking, this only finishes the job, and keeps the clocks still while the CPU
+     *  is unformed. */
+    private fun pollOnce(): Boolean {
+        if (finished) return true
+        if (holdWhileUnformed()) return false
+        remaining.removeAll { it.amount <= 0L }
+        val stale = isStale
+        if (remaining.isEmpty()) {
+            finished = true
+            // A stale job's craft is gone, its tail is not waited on.
+            withdraw(completed = !stale)
             // A stale job's op id may belong to a newer plan by now (ids restart each
             // plan), so its records are not this job's to clear.
             if (!stale) {
                 cpu.completePendingOp()
                 cpu.clearOpResume(opId)
             }
-            // The craft is complete THIS tick (no latency added); the sweep only
-            // collects what the machine finishes afterwards.
-            if (!stale) spawnSweeper(getters)
             return true
         }
-        // Update per-op resume info so a save mid-stream resumes with the right remaining count.
-        if (!stale && opId >= 0 && cpu.opResumeInfo[opId] != null) {
-            val existing = cpu.opResumeInfo[opId]!!
-            cpu.setOpResume(opId, resumeInfo(existing.pullTargets, existing.dimension, existing.pullSlots).copy(heldHandler = existing.heldHandler))
-        }
+        saveProgress()
         return false
     }
 
-    /** What a reload needs to carry this job on: every output still outstanding, with its
-     *  per-operation count so a bonus copy of the main output is still told apart. */
+    /** Keep the resume record on what is still owed, so a save mid-stream resumes right.
+     *  Called by a collector right after it hands this job anything. */
+    internal fun saveProgress() {
+        if (!progressUnsaved) return
+        progressUnsaved = false
+        if (finished || isStale || opId < 0) return
+        cpu.opResumeInfo[opId]?.let { existing ->
+            cpu.setOpResume(opId, resumeInfo(existing.pullTargets, existing.dimension, existing.pullSlots).copy(heldHandler = existing.heldHandler))
+        }
+    }
+
+    /** Put a poll for this job on the scheduler: it finishes the job once the collectors
+     *  have handed over every guaranteed output, or times out. */
+    private fun registerPoll(label: String, machines: Set<net.minecraft.core.GlobalPos>): SchedulerImpl.PendingJob {
+        val timeoutTicks = if (api.timeout > 0) api.timeout.toLong() else 6000L
+        deadlineTick = scheduler.currentTick + timeoutTicks
+        val pending = SchedulerImpl.PendingJob(
+            pollFn = { pollOnce() },
+            timeoutAt = scheduler.currentTick + timeoutTicks,
+            onComplete = { success ->
+                livePolls--
+                // Timed out or failed: stop taking outputs, the collectors move on.
+                if (!success) withdraw()
+                pendingResult.complete(success)
+            },
+            label = label,
+            machines = machines,
+        )
+        scheduler.addPendingJob(pending)
+        pulls.add(pending)
+        livePolls++
+        return pending
+    }
+
+    /** What a reload needs to carry this job on: every output still outstanding. The
+     *  per-operation counts are still written for saves read by older versions. */
     private fun resumeInfo(
         pullTargets: List<Pair<net.minecraft.core.BlockPos, net.minecraft.core.Direction>>,
         dimension: net.minecraft.resources.ResourceKey<net.minecraft.world.level.Level>? = pullDimension,
         slots: List<Set<Int>?> = pullSlots,
     ): CraftingCoreBlockEntity.OpResumeInfo {
-        fun perOp(state: OutputState): Int {
-            val group = groups.firstOrNull { it.required === state || it.optional === state } ?: return 1
-            val n = if (group.required === state) group.perOpRequired else group.perOpOptional
-            return n.coerceIn(1L, Int.MAX_VALUE.toLong()).toInt()
-        }
+        fun perOp(state: OutputState, opt: Boolean): Int = declaredOutputs
+            .filter { it.first.optional == opt && it.first.itemId == state.itemId && it.first.componentsHash == state.componentsHash }
+            .sumOf { it.first.count.toLong() }
+            .coerceIn(1L, Int.MAX_VALUE.toLong()).toInt()
+        val owed = remaining.filter { it.amount > 0L }
         return CraftingCoreBlockEntity.OpResumeInfo(
             processingApiName = api.name,
-            outputs = remaining.map { it.template.copyWithCount(1) to it.amount },
+            outputs = owed.map { it.template.copyWithCount(1) to it.amount },
             pullTargets = pullTargets,
-            outputsPerOp = remaining.map { perOp(it) },
+            outputsPerOp = owed.map { perOp(it, false) },
             optionals = optional.filter { it.amount > 0L }.map {
-                CraftingCoreBlockEntity.ResumeOutput(it.template.copyWithCount(1), it.amount, perOp(it))
+                CraftingCoreBlockEntity.ResumeOutput(it.template.copyWithCount(1), it.amount, perOp(it, true))
             },
             dimension = dimension,
             pullSlots = slots,
         )
     }
 
-    /** The opposite misfiling of [borrowShortfall]'s: a bonus-multiplied machine (a SAG
-     *  mill with grinding balls) inflates a poll's haul past the per-operation bound, so
-     *  bonus copies get filed as GUARANTEED and the job completes while the machine is
-     *  still finishing its last operations. This sweep keeps draining the declared
-     *  output types into NETWORK STORAGE until the machine has been quiet for the job's
-     *  own measured pace, so the tail never strands in the output slots.
-     *
-     *  Safety properties, in order of importance:
-     *    * PASSIVE: any active pull sharing a machine makes it stand down that poll
-     *      (the tail feeds that pull instead), so a stocker loop's immediate next
-     *      craft is never starved into its timeout.
-     *    * BOUNDED: a hard lifetime ([SWEEP_MAX_TICKS]) and a per-type take ceiling
-     *      ([SWEEP_MAX_PER_TYPE]), so a network-backed target (an ME interface) can
-     *      never be churned beyond a plausible tail.
-     *    * CONSERVING: finds go to network storage. What storage refuses goes back into
-     *      the machine it came from and the sweep ends, the machine then keeps its tail
-     *      exactly as it did before the sweep existed. The op is complete, so nothing
-     *      would ever flush an idle buffer the rest was forced into. A removed CPU
-     *      aborts before touching the machine.
-     *  Not persisted across reloads: a tail lost to one sits in the machine exactly
-     *  as it did before the sweep existed. */
-    private fun spawnSweeper(getters: List<CardHandle.StorageGetter>) {
-        if (activeTargets.isEmpty()) return
-        // Captured now, the job object may serve another invocation while the sweep runs.
-        val targets = activeTargets
-        val wanted = groups.mapNotNull { it.required ?: it.optional }
-        if (wanted.isEmpty()) return
-        val quiet = quietTicks
-        val born = scheduler.currentTick
-        var lastFind = born
-        var lastPoll = Long.MIN_VALUE
-        val taken = HashMap<String, Long>()
-        lateinit var self: SchedulerImpl.PendingJob
-        self = SchedulerImpl.PendingJob(
-            pollFn = pollFn@{
-                val now = scheduler.currentTick
-                if (cpu.isRemoved) return@pollFn true
-                if (now - lastFind >= quiet) return@pollFn true
-                if (now - lastPoll < SWEEP_POLL_INTERVAL) return@pollFn false
-                lastPoll = now
-                if (scheduler.hasActiveJobOnTargets(targets, listOf(self))) return@pollFn false
-                var foundAny = false
-                var snapshot: damien.nodeworks.network.NetworkSnapshot? = null
-                fun network(): damien.nodeworks.network.NetworkSnapshot =
-                    snapshot ?: damien.nodeworks.network.NetworkDiscovery.discoverNetwork(level, cpu.blockPos).also { snapshot = it }
-                for (state in wanted) {
-                    val typeKey = state.itemId + "|" + state.componentsHash
-                    val budget = SWEEP_MAX_PER_TYPE - (taken[typeKey] ?: 0L)
-                    if (budget <= 0L) continue
-                    val filter: (net.minecraft.world.item.ItemStack) -> Boolean = { stack ->
-                        val sid = net.minecraft.core.registries.BuiltInRegistries.ITEM.getKey(stack.item)?.toString()
-                        sid == state.itemId &&
-                            damien.nodeworks.script.BufferKey.componentsHash(stack) == state.componentsHash
-                    }
-                    for (getter in getters) {
-                        val storage = getter.getStorage() ?: continue
-                        // Nothing leaves the machine before storage has shown room for it. A full
-                        // network ends the sweep with the tail still in the machine, where it was
-                        // before the sweep existed, never in a buffer with no plan to drain it.
-                        val probe = try {
-                            PlatformServices.storage.peekStack(storage, filter, null)
-                        } catch (_: Exception) { null } ?: continue
-                        val room = roomInStorage(network(), probe, budget)
-                        if (room <= 0L) return@pollFn true
-                        val stacks = try {
-                            PlatformServices.storage.extractStacksByPredicate(storage, filter, room)
-                        } catch (_: Exception) { emptyList() }
-                        for (stack in stacks) {
-                            if (stack.isEmpty) continue
-                            foundAny = true
-                            taken.merge(typeKey, stack.count.toLong(), Long::plus)
-                            val inserted = NetworkStorageHelper.insertItemStack(level, network(), stack, null)
-                            val left = stack.count - inserted
-                            if (left > 0) {
-                                // The room seen a moment ago is gone. Back into the machine, and
-                                // only a machine that refuses its own output leaves the rest in the
-                                // buffer, which the idle CPU drains once storage has room again.
-                                val back = stack.copyWithCount(left)
-                                val returned = PlatformServices.storage.insertItemStack(storage, back)
-                                if (returned < left) {
-                                    cpu.addToBufferForced(back.copyWithCount(left - returned), (left - returned).toLong(), true)
-                                }
-                                return@pollFn true
-                            }
-                        }
-                    }
-                }
-                if (foundAny) lastFind = now
-                false
-            },
-            timeoutAt = born + SWEEP_MAX_TICKS,
-            label = "sweep:${api.name}",
-            targets = targets,
-            passive = true,
-        )
-        scheduler.addPendingJob(self)
-    }
-
     /** How many of [stack]'s kind the network's Storage Cards would take right now, up to
      *  [limit]. Asks card by card, skipping cards whose rules refuse the item as the real
      *  insert would, and stops once [limit] is reached. Shared storage behind several
      *  cards is asked once. */
-    private fun roomInStorage(
-        snapshot: damien.nodeworks.network.NetworkSnapshot,
-        stack: net.minecraft.world.item.ItemStack,
-        limit: Long,
-    ): Long {
+    internal fun roomInStorage(stack: net.minecraft.world.item.ItemStack, limit: Long): Long {
+        val snapshot = network()
         var room = 0L
         val registries = level.registryAccess()
         val seen = HashSet<net.minecraft.core.BlockPos>()
@@ -573,47 +498,11 @@ class ProcessingJob(
         return minOf(room, limit)
     }
 
-    /** Two operations finishing in one tick with no bonus look like one with a bonus, so a
-     *  guaranteed copy can be filed as optional and sent to storage. If that is the only
-     *  thing holding the job up and the machine has gone quiet, take the shortfall back from
-     *  storage into the buffer and finish. True when the job may complete. */
-    private fun borrowShortfall(network: () -> damien.nodeworks.network.NetworkSnapshot): Boolean {
-        val short = groups.filter { (it.required?.amount ?: 0L) > 0L }
-        if (short.isEmpty()) return true
-        if (short.any { it.optionalSent < it.required!!.amount }) return false
-        val now = scheduler.currentTick
-        val quiet = now - lastProgressTick >= quietTicks
-        if (!quiet && now + 1 < deadlineTick) return false
-        // Borrowing walks every storage card, so a failed attempt waits another quiet period.
-        if (now - lastBorrowTick < quietTicks) return false
-        lastBorrowTick = now
-        for (group in short) {
-            val req = group.required!!
-            val stacks = try {
-                NetworkStorageHelper.extractVariantAcrossNetwork(level, network(), req.itemId, req.template.componentsPatch, req.amount)
-            } catch (_: Exception) { emptyList() }
-            for (stack in stacks) {
-                if (stack.isEmpty) continue
-                val n = stack.count.toLong()
-                holdInBuffer(stack, n, networkFull = false)
-                req.amount -= n
-                group.optionalSent -= n
-            }
-        }
-        remaining.removeAll { it.amount <= 0L }
-        return remaining.isEmpty()
-    }
-
     /** Send an optional output to network storage. What storage won't take stays with
      *  the craft in the buffer, over capacity if it must, until the player frees space.
      *  Never back into the machine, never dropped. */
-    private fun routeOptional(
-        stack: net.minecraft.world.item.ItemStack,
-        snapshot: damien.nodeworks.network.NetworkSnapshot,
-        @Suppress("UNUSED_PARAMETER") source: damien.nodeworks.platform.ItemStorageHandle,
-    ) {
-        val inserted = NetworkStorageHelper.insertItemStack(level, snapshot, stack, null)
-        val left = stack.count - inserted
+    private fun routeOptional(stack: net.minecraft.world.item.ItemStack) {
+        val left = stack.count - insertIntoNetwork(stack)
         if (left <= 0) return
         holdInBuffer(stack.copyWithCount(left), left.toLong(), networkFull = true)
     }
@@ -641,13 +530,17 @@ class ProcessingJob(
         /** The machines this poll waits on, for busy checks. Defaults to [pullTargets]; the
          *  resume path passes its saved targets here while leaving [pullTargets] empty. */
         machines: Set<net.minecraft.core.GlobalPos> = machinesOf(pullTargets, dimension ?: level.dimension()),
+        /** What [getters] read, by index, so the job joins those machines' collectors.
+         *  Defaults to [pullTargets]; the resume path passes its saved targets. */
+        readTargets: List<Pair<net.minecraft.core.BlockPos, net.minecraft.core.Direction>> = pullTargets,
+        /** Slot limit of each of [readTargets], by index. */
+        readSlots: List<Set<Int>?> = emptyList(),
     ) {
         pullDimension = dimension
         pullSlots = emptyList()
-        // The resume path passes no targets, which keeps the greedy paths
-        // (surplus vacuum, sweep) off for it: the pre-sweep behavior.
-        activeTargets = pullTargets.map { it.first.asLong() }.toSet()
-        if (tryExtract(getters)) {
+        // No targets to persist means the resume path: the record is on disk already.
+        joinCollectors(getters, readTargets, dimension, readSlots, resumed = pullTargets.isEmpty())
+        if (pollOnce()) {
             pendingResult.complete(true)
             return
         }
@@ -660,18 +553,7 @@ class ProcessingJob(
                 cpu.setOpResume(opId, resumeInfo(pullTargets))
             }
         }
-        val timeoutTicks = if (api.timeout > 0) api.timeout.toLong() else 6000L
-        deadlineTick = scheduler.currentTick + timeoutTicks
-        val pending = SchedulerImpl.PendingJob(
-            pollFn = { tryExtract(getters) },
-            timeoutAt = scheduler.currentTick + timeoutTicks,
-            onComplete = { success -> pendingResult.complete(success) },
-            label = "resume:${api.name}",
-            targets = activeTargets,
-            machines = machines,
-        )
-        scheduler.addPendingJob(pending)
-        pulls.add(pending)
+        registerPoll("resume:${api.name}", machines)
     }
 
     companion object {

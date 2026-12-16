@@ -83,17 +83,17 @@ object BlockProcessingHandler {
         }
         val scheduler = ResumeScheduler.scheduler
         val job = ProcessingJob(api, cpu, level, scheduler, pending, bulkOutputOverride, opId)
-        val getters = outputCards.map { card ->
-            CardHandle.StorageGetter { NetworkStorageHelper.getStorage(handlerLevel, card) }
-        }
         // Output cards' (pos, face) coords double as the poll's resume
         // targets so a reload mid-process restarts the poll instead of
-        // re-invoking the handler against an already-drained buffer.
+        // re-invoking the handler against an already-drained buffer. They also
+        // name the machines whose collectors the job joins, read the same way a
+        // card reads its block.
         val pullTargets = outputCards.mapNotNull { card ->
             val cap = card.capability as? damien.nodeworks.card.StorageSideCapability
                 ?: return@mapNotNull null
             cap.adjacentPos to cap.defaultFace
-        }
+        }.distinct()
+        val getters = ProcessingJob.targetGetters(handlerLevel, pullTargets, handlerLevel.dimension(), emptyList())
         job.startPoll(getters, pullTargets, handlerLevel.dimension())
 
         // startPoll completes synchronously when outputs were sitting in the
