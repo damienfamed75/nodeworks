@@ -492,6 +492,7 @@ class ProcessingSetScreen(
                 "Carry a Portable Inventory Terminal linked",
                 "to a network in range, and this field",
                 "suggests the tags already used there.",
+                "Tags on sets you carry are suggested too.",
             )
         }
     }
@@ -502,7 +503,8 @@ class ProcessingSetScreen(
         val (sx, sy, sw, sh) = suggestionBounds().toList()
         graphics.fill(sx, sy, sx + sw, sy + sh, SUGGEST_BORDER)
         graphics.fill(sx + 1, sy + 1, sx + sw - 1, sy + sh - 1, SUGGEST_BG)
-        val header = if (tagSuggestions.networkName.isNotEmpty()) "Tags on ${tagSuggestions.networkName}" else "Tags on linked network"
+        // Short, the list is only as wide as the field.
+        val header = if (tagSuggestions.found) "Network + inventory" else "From inventory"
         graphics.drawString(font, font.plainSubstrByWidth(header, sw - 6), sx + 3, sy + 2, SUGGEST_HEADER)
         val rows = minOf(SUGGEST_VISIBLE, suggestionRows.size)
         for (i in 0 until rows) {

@@ -15,7 +15,8 @@ import net.minecraft.world.item.ItemStack
  * from any network, so the player's Portable Inventory Terminal says which network to
  * ask: the first one carried, found the way the open-terminal hotkey finds it, linked
  * and reachable by the same rules as opening it. With none, [found] is false and the
- * editor shows a hint instead of suggestions.
+ * editor shows a hint. Tags on the Processing Sets the player carries are suggested
+ * either way, so a batch of sets can share a new tag before any sits in storage.
  */
 data class RecipeTagSuggestions(
     val found: Boolean,
@@ -27,11 +28,26 @@ data class RecipeTagSuggestions(
         val NONE = RecipeTagSuggestions(false, "", emptyList())
         private const val MAX_NETWORK_NAME = 64
 
-        fun forPlayer(player: ServerPlayer): RecipeTagSuggestions = try {
-            resolve(player)
-        } catch (_: Exception) {
-            // Suggestions are a convenience, a lookup that fails must not stop the editor opening.
-            NONE
+        fun forPlayer(player: ServerPlayer): RecipeTagSuggestions {
+            val network = try {
+                resolve(player)
+            } catch (_: Exception) {
+                // Suggestions are a convenience, a lookup that fails must not stop the editor opening.
+                NONE
+            }
+            val tags = (network.tags + carriedTags(player)).distinct().sorted().take(RecipeTags.MAX_SUGGESTIONS)
+            return network.copy(tags = tags)
+        }
+
+        /** Tags on the Processing Sets in the player's inventory, offhand included. */
+        private fun carriedTags(player: ServerPlayer): List<String> {
+            val inv = player.inventory
+            return ((0 until 36) + Inventory.SLOT_OFFHAND).asSequence()
+                .map { inv.getItem(it) }
+                .filter { it.item is damien.nodeworks.card.ProcessingSet }
+                .map { damien.nodeworks.card.ProcessingSet.getRecipeTag(it) }
+                .filter { it.isNotEmpty() }
+                .toList()
         }
 
         private fun resolve(player: ServerPlayer): RecipeTagSuggestions {

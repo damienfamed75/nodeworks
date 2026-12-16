@@ -138,6 +138,8 @@ The suggestions come from the network your
 <ItemLink id="portable_inventory_terminal" /> is linked to. Carry one in your
 inventory or its Curios slot, with a Link Crystal for a network in range. With
 none, a **?** next to the **+** says so, and you can still type any tag.
+Tags on Processing Sets in your inventory are suggested too, with or without a
+terminal, so a stack of new Sets can share a tag before any goes into storage.
 
 Changing a Set's tag doesn't change the recipe itself, so Handlers bound to the
 recipe keep it.
