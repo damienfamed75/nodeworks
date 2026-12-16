@@ -42,6 +42,18 @@ class NetworkInventoryCache(
         if (oldGone) fullScan()
     }
 
+    /** Moves polling to [pos] when the block it polls from sits in an unloaded chunk.
+     *  The cache can't see the network from there, so a consumer that trusts it to
+     *  say nothing is held would wait on a picture that never updates. */
+    fun adoptEntryIfUnloaded(pos: BlockPos) {
+        if (networkEntryNode != pos && !level.isLoaded(networkEntryNode)) networkEntryNode = pos
+    }
+
+    /** Set once some handler was bigger than this cache reads, so slots past the cap
+     *  can hold items it never lists. */
+    var truncated: Boolean = false
+        private set
+
     /** Consecutive orphan checks that found the entry point gone, see [isOrphan]. */
     private var deadEntryChecks = 0
 
@@ -105,8 +117,49 @@ class NetworkInventoryCache(
     private val keysByItemId = HashMap<String, MutableSet<BufferKey.Key>>()
 
     private fun putEntry(key: BufferKey.Key, entry: SerialEntry) {
+        val wasAvailable = entry.info.count > 0L && isAvailable(key.itemId)
         entries[key] = entry
         keysByItemId.getOrPut(key.itemId) { HashSet() }.add(key)
+        if (entry.info.count > 0L && !wasAvailable) noteAppeared(key.itemId)
+    }
+
+    /** Whether some variant of [itemId] is held with a count above zero. */
+    private fun isAvailable(itemId: String): Boolean =
+        keysByItemId[itemId]?.any { (entries[it]?.info?.count ?: 0L) > 0L } == true
+
+    // Item ids in the order they went from none held to some held, so a consumer that
+    // found nothing it wants only has to look at what is new since then, not at the
+    // whole network again. Bounded, a consumer that falls further behind rechecks all.
+    private val appeared = ArrayDeque<String>()
+    private var appearedBase = 0L
+
+    /** Sequence number of the next id to appear, see [appearedSince]. */
+    val appearedSeq: Long get() = appearedBase + appeared.size
+
+    private fun noteAppeared(itemId: String) {
+        appeared.addLast(itemId)
+        if (appeared.size > MAX_APPEARED) {
+            appeared.removeFirst()
+            appearedBase++
+        }
+    }
+
+    /** Visits the ids that appeared from [seq] on, until [visit] returns true. Returns
+     *  true if one did, false if none did, and null when [seq] is older than the log
+     *  keeps, so the caller has to look at everything. */
+    fun appearedSince(seq: Long, visit: (String) -> Boolean): Boolean? {
+        if (seq < appearedBase) return null
+        for (i in (seq - appearedBase).toInt() until appeared.size) {
+            if (visit(appeared[i])) return true
+        }
+        return false
+    }
+
+    /** Visits every item id currently held with a count above zero. */
+    fun forEachAvailableItemId(visit: (String) -> Unit) {
+        for ((itemId, keys) in keysByItemId) {
+            if (keys.any { (entries[it]?.info?.count ?: 0L) > 0L }) visit(itemId)
+        }
     }
 
     private fun removeEntry(key: BufferKey.Key) {
@@ -243,6 +296,8 @@ class NetworkInventoryCache(
         // below it (1000 large chests is ~100k), it stops a handler reporting
         // an absurd slot count from planning millions of units every cycle.
         private const val MAX_SLOTS_PER_HANDLER = 1 shl 20
+        /** Appearances [appearedSince] remembers. */
+        private const val MAX_APPEARED = 4096
         private val logger = org.slf4j.LoggerFactory.getLogger("nodeworks-inventory-cache")
 
         /** Global registry of caches. Keyed by UUID string when controller exists, or dim:pos as fallback. */
@@ -538,6 +593,7 @@ class NetworkInventoryCache(
      *  [pollUnit]. Returns entries read. */
     private fun readRange(unit: PollUnit, reader: RangeReader, defer: (PollUnit) -> Unit): Int {
         measuredSizes[unit.pos] = MeasuredSize(reader.size, indexed = true)
+        if (reader.size > MAX_SLOTS_PER_HANDLER) truncated = true
         val limit = minOf(reader.size, MAX_SLOTS_PER_HANDLER)
         val open = unit.until == Int.MAX_VALUE
         val end = if (open) minOf(limit, unit.from + SLOTS_PER_UNIT) else minOf(unit.until, limit)

@@ -46,7 +46,15 @@ sealed class FilterRule {
 
     /** Item or fluid tag membership. Components aren't expressible here, MC
      *  tags are registry-id-set-based. */
-    data class Tag(val tagId: String) : FilterRule()
+    data class Tag(val tagId: String) : FilterRule() {
+        // Resolved once per rule, so a rule tested against every slot of a big network
+        // doesn't parse the tag id and intern a tag key for each one.
+        private val ident: Identifier? = Identifier.tryParse(tagId)
+        val itemTag: net.minecraft.tags.TagKey<net.minecraft.world.item.Item>? =
+            ident?.let { net.minecraft.tags.TagKey.create(net.minecraft.core.registries.Registries.ITEM, it) }
+        val fluidTag: net.minecraft.tags.TagKey<net.minecraft.world.level.material.Fluid>? =
+            ident?.let { net.minecraft.tags.TagKey.create(net.minecraft.core.registries.Registries.FLUID, it) }
+    }
 
     /** Regex over the resource id. */
     data class Regex(val pattern: java.util.regex.Pattern) : FilterRule()
@@ -182,19 +190,19 @@ sealed class FilterRule {
  *  patch) match any variant of the item. */
 fun FilterRule.matches(stack: ItemStack): Boolean {
     if (stack.isEmpty) return false
-    val itemId = BuiltInRegistries.ITEM.getKey(stack.item).toString()
     return when (this) {
         is FilterRule.Any -> true
+        // Checked on the stack's holder, without building the id string.
+        is FilterRule.Tag -> itemTag != null && stack.`is`(itemTag)
+        is FilterRule.Kinded -> this.kind == ResourceKind.ITEM && this.inner.matches(stack)
+        is FilterRule.Invalid -> false
         is FilterRule.Item -> {
-            if (itemId != this.itemId) return false
+            if (BuiltInRegistries.ITEM.getKey(stack.item).toString() != this.itemId) return false
             val expected = this.componentsPatch ?: return true
             BufferKey.componentsHash(stack) == BufferKey.componentsHash(expected)
         }
-        is FilterRule.Tag -> matchesIdAsTag(itemId, this.tagId, ResourceKind.ITEM)
-        is FilterRule.Regex -> this.pattern.matcher(itemId).matches()
-        is FilterRule.Namespace -> itemId.startsWith("${this.namespace}:")
-        is FilterRule.Kinded -> this.kind == ResourceKind.ITEM && this.inner.matches(stack)
-        is FilterRule.Invalid -> false
+        is FilterRule.Regex -> this.pattern.matcher(BuiltInRegistries.ITEM.getKey(stack.item).toString()).matches()
+        is FilterRule.Namespace -> BuiltInRegistries.ITEM.getKey(stack.item).namespace == this.namespace
     }
 }
 
@@ -206,7 +214,7 @@ fun FilterRule.matches(resourceId: String, kind: ResourceKind): Boolean {
     return when (this) {
         is FilterRule.Any -> true
         is FilterRule.Item -> resourceId == this.itemId
-        is FilterRule.Tag -> matchesIdAsTag(resourceId, this.tagId, kind)
+        is FilterRule.Tag -> matchesIdAsTag(resourceId, this, kind)
         is FilterRule.Regex -> this.pattern.matcher(resourceId).matches()
         is FilterRule.Namespace -> resourceId.startsWith("${this.namespace}:")
         is FilterRule.Kinded -> this.kind == kind && this.inner.matches(resourceId, kind)
@@ -214,17 +222,16 @@ fun FilterRule.matches(resourceId: String, kind: ResourceKind): Boolean {
     }
 }
 
-private fun matchesIdAsTag(resourceId: String, tagId: String, kind: ResourceKind): Boolean {
-    val tagIdent = Identifier.tryParse(tagId) ?: return false
+private fun matchesIdAsTag(resourceId: String, rule: FilterRule.Tag, kind: ResourceKind): Boolean {
     val resIdent = Identifier.tryParse(resourceId) ?: return false
     return when (kind) {
         ResourceKind.ITEM -> {
-            val tagKey = net.minecraft.tags.TagKey.create(net.minecraft.core.registries.Registries.ITEM, tagIdent)
+            val tagKey = rule.itemTag ?: return false
             val item = BuiltInRegistries.ITEM.getValue(resIdent) ?: return false
             item.builtInRegistryHolder().`is`(tagKey)
         }
         ResourceKind.FLUID -> {
-            val tagKey = net.minecraft.tags.TagKey.create(net.minecraft.core.registries.Registries.FLUID, tagIdent)
+            val tagKey = rule.fluidTag ?: return false
             val fluid = BuiltInRegistries.FLUID.getValue(resIdent) ?: return false
             fluid.builtInRegistryHolder().`is`(tagKey)
         }

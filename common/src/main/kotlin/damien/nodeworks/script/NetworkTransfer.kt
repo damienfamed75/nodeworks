@@ -21,7 +21,12 @@ object NetworkTransfer {
 
     /** Where the next round robin insert starts. Owned and persisted by the device,
      *  the mover only advances it. */
-    class RoundRobinCursor(var index: Int = 0)
+    class RoundRobinCursor(var index: Int = 0) {
+        /** Cards the last [pull] looked at, and how many it had to look at, so a caller
+         *  can tell when runs the deadline split have covered every card between them. */
+        var lastCovered: Int = 0
+        var lastTotal: Int = 0
+    }
 
     /** The Storage Cards a move may use: on [channel], and never one facing a position
      *  in [exclude], so an inventory that both holds a Storage Card and feeds the network
@@ -131,6 +136,8 @@ object NetworkTransfer {
     ): Long {
         // A blank rule is one still being typed. It must not read as "everything".
         val active = rules.filter { it.isNotBlank() }
+        rotation?.lastCovered = 0
+        rotation?.lastTotal = 0
         if (active.isEmpty() || maxItems <= 0L) return 0L
         val registries = level.registryAccess()
         val matches: (ItemStack) -> Boolean = { stack -> active.any { CardHandle.matchesFilter(stack, it, registries) } }
@@ -138,6 +145,7 @@ object NetworkTransfer {
         var total = 0L
         val cards = destinationCards(snapshot, channel, exclude)
         if (cards.isEmpty()) return 0L
+        rotation?.lastTotal = cards.size
         val start = rotation?.index?.takeIf { it in cards.indices } ?: 0
         var covered = 0
         while (covered < cards.size) {
@@ -148,10 +156,12 @@ object NetworkTransfer {
             covered++
             val storage = NetworkStorageHelper.getStorage(level, card) ?: continue
             val cap = card.capability as? StorageSideCapability
+            val scanCursor = cap?.let { cursorFor?.invoke(it.adjacentPos) }
             val extracted = PlatformServices.storage.extractStacksByPredicate(
-                storage, matches, remaining, cap?.let { cursorFor?.invoke(it.adjacentPos) },
+                storage, matches, remaining, scanCursor,
             )
-            for (stack in extracted) {
+            var turnedAway = false
+            for ((index, stack) in extracted.withIndex()) {
                 if (stack.isEmpty) continue
                 val itemId = BuiltInRegistries.ITEM.getKey(stack.item)?.toString()
                 val patch = stack.componentsPatch
@@ -172,6 +182,8 @@ object NetworkTransfer {
                     damien.nodeworks.platform.MoveDeadline.progressed()
                 }
                 if (placed < stack.count) {
+                    // The last stack is the one from the slot a held cursor stays on.
+                    if (index == extracted.lastIndex) turnedAway = true
                     // The sink filled mid-stack. Back into the card it came from first,
                     // then anywhere on the network, and the caller gets the rest.
                     var leftover = stack.copyWithCount(stack.count - placed)
@@ -188,8 +200,18 @@ object NetworkTransfer {
                     }
                 }
             }
+            // A held cursor stays on the slot it only partly took from. When the sink turned
+            // that stack away it went back there, so step past it, or every pull would take
+            // and return the same stack and never reach the slots after it.
+            if (turnedAway && scanCursor != null && scanCursor.heldSlot) {
+                scanCursor.slot++
+                scanCursor.heldSlot = false
+            }
         }
-        if (rotation != null) rotation.index = if (covered >= cards.size || remaining <= 0L) 0 else (start + covered) % cards.size
+        if (rotation != null) {
+            rotation.index = if (covered >= cards.size || remaining <= 0L) 0 else (start + covered) % cards.size
+            rotation.lastCovered = covered
+        }
         return total
     }
 }

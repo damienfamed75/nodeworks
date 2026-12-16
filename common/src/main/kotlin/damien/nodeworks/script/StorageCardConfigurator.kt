@@ -141,6 +141,7 @@ object StorageCardConfigurator {
         regex: Regex,
         mutate: (ItemStack) -> Unit,
     ) {
+        var anyChanged = false
         for (node in snapshot.nodes) {
             val be = level.getBlockEntity(node.pos) as? NodeBlockEntity ?: continue
             var changed = false
@@ -155,8 +156,14 @@ object StorageCardConfigurator {
                     changed = true
                 }
             }
-            if (changed) be.setChanged()
+            if (changed) {
+                be.setChanged()
+                anyChanged = true
+            }
         }
+        // Snapshots carry each card's rules, and devices reuse one for a few ticks, so an
+        // edited card would keep routing by its old rules until the next walk.
+        if (anyChanged) snapshot.networkId?.let { damien.nodeworks.network.NetworkDiscovery.invalidate(it) }
     }
 
     /** Glob-to-regex: `*` becomes `.*`, every other char is escaped literally

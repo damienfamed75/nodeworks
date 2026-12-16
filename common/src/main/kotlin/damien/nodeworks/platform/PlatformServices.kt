@@ -657,6 +657,23 @@ class ScanCursor {
     /** True when [key] already had its full turn (the call ran out of time, not items), so
      *  the next call starts after it and a slow type can't hold the scan in place. */
     var keyDone: Boolean = false
+
+    /** Opt-in: when a call's count runs out partway through a slot, the next call starts on
+     *  that slot again instead of after it. Good for a puller that keeps taking the same
+     *  item from a big slot, wrong for a round robin that should move on. */
+    var holdPartialSlot: Boolean = false
+
+    /** Set by the last call: true when it stayed on a partly taken slot, see
+     *  [holdPartialSlot]. */
+    var heldSlot: Boolean = false
+
+    /** Calls in a row that stayed on the same slot. Capped, so a slot that is refilled as
+     *  fast as it is emptied can't keep the scan from the matching slots after it. */
+    var holdStreak: Int = 0
+
+    companion object {
+        const val MAX_HOLD_STREAK = 8
+    }
 }
 
 /** Result of [StorageService.previewMove]. [available] is how many matching items the
