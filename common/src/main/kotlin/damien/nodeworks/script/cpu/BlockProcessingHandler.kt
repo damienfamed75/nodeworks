@@ -195,9 +195,12 @@ object BlockProcessingHandler {
                     }
                 }
             }
-            if (sent <= 0L && !lost && bank.allProbed && bank.machines.indices.none { canRun(handlerLevel, bank.machines[it], bank.probeAt(it)) }) {
-                // Every block takes every input on paper, but none can take this recipe at all
-                // (a drawer locked to one item, a fluid tank): route as one pool, as before.
+            if (sent <= 0L && !lost && bank.allProbed && bank.machines.indices.none { bank.probeAt(it).hasStorage }) {
+                // No block behind the cards holds items at all (fluid tanks): route as one
+                // pool, as before. Blocks that hold items but refuse an input are not told
+                // apart from full ones, a full machine can look locked to another item, and
+                // pooling then would split one batch across two machines. Such a setup waits,
+                // and card filters that keep each input to its own block route it as a pool.
                 val outcome = sendSteps(handlerLevel, microSnapshot, cpu, handlerBE, api, slots, maxBatches, scoped = false)
                 sent = outcome.sent
                 reason = outcome.reason
@@ -251,26 +254,30 @@ object BlockProcessingHandler {
      * [cap]: most whole batches, up to the asked number, the machine has room for.
      * [priority]: the highest priority among its cards that take any of the inputs, so a
      * high-priority card on a side that refuses everything doesn't promote the machine.
-     * [slotTook]: per input, whether any of its cards took some on its own.
+     * [hasStorage]: every input has a card facing a block that holds items.
      */
-    private class MachineProbe(val cap: Long, val priority: Int, val slotTook: BooleanArray)
+    private class MachineProbe(val cap: Long, val priority: Int, val hasStorage: Boolean)
 
     /**
-     * Each input is first checked on its own. A recipe with more than one input is then
-     * checked with the joint simulate, which places the inputs together, so inputs competing
-     * for one slot, or one taken only once another is in, read true: a machine that can't
-     * take a whole batch never counts as room, and is never handed a share it would refuse.
+     * Each input is first checked on its own. When that can read wrong, the joint simulate,
+     * which places every input together, settles it: several inputs (competing for one slot,
+     * or one taken only once another is in) or several cards for one input (two faces of
+     * one inventory counting its room twice). A machine never counts room for a batch it
+     * would refuse, so it is never handed a share it can't take.
      */
     private fun probeMachine(level: ServerLevel, slots: List<StepSlot>, maxBatches: Long): MachineProbe {
         var best = maxBatches
         var priority: Int? = null
-        val slotTook = BooleanArray(slots.size)
-        for ((s, slot) in slots.withIndex()) {
+        var hasStorage = true
+        var anyTook = false
+        for (slot in slots) {
             val need = slot.perBatch * maxBatches
             var capacity = 0L
+            var storageSeen = false
             for (card in slot.cards) {
                 if (capacity >= need) break
                 val dest = NetworkStorageHelper.getStorage(level, card) ?: continue
+                storageSeen = true
                 val took = try {
                     simulateInsert(dest, slot.ingredient.stack, need - capacity)
                 } catch (_: Exception) { 0L }
@@ -280,50 +287,28 @@ object BlockProcessingHandler {
                     priority = maxOf(priority ?: p, p)
                 }
             }
-            slotTook[s] = capacity > 0L
+            if (!storageSeen) hasStorage = false
+            if (capacity > 0L) anyTook = true
             best = minOf(best, capacity / slot.perBatch)
         }
-        if (slots.size > 1 && slotTook.any { it }) {
-            // Start from the per-input bound, or from the whole order when an input that is
-            // taken only after another read zero, and halve down to one batch.
-            var n = if (best > 0L) best else maxBatches
-            best = 0L
-            while (n >= 1L) {
-                if (stepFits(level, slots, n)) { best = n; break }
-                n /= 2L
-            }
+        if (anyTook && hasStorage && (slots.size > 1 || slots.any { it.cards.size > 1 })) {
+            best = jointCap(level, slots, if (best > 0L) best else maxBatches)
         }
-        return MachineProbe(best.coerceAtLeast(0L), priority ?: 0, slotTook)
+        return MachineProbe(best.coerceAtLeast(0L), priority ?: 0, hasStorage)
     }
 
-    /**
-     * Whether [machine] could ever run the recipe: it has room now, or each input has a card
-     * that takes it or a block already holding that exact item, data included. False for a
-     * block that can't take an input at all (a fluid tank, a drawer locked to another item),
-     * true for one that is only full. Asked only when nothing could be sent, and it stops at
-     * the first runnable machine, so a full bank scans one inventory per retry.
-     */
-    private fun canRun(level: ServerLevel, machine: Machine, probe: MachineProbe): Boolean {
-        if (probe.cap > 0L) return true
-        for ((s, slot) in machine.slots.withIndex()) {
-            if (probe.slotTook[s]) continue
-            val wanted = slot.ingredient.stack
-            val holds = slot.cards.any { card ->
-                val dest = NetworkStorageHelper.getStorage(level, card) ?: return@any false
-                try {
-                    if (slot.key.isPlain) {
-                        PlatformServices.storage.findFirstItem(dest) { it == slot.key.itemId } != null
-                    } else {
-                        PlatformServices.storage.findFirstItem(dest) { it == slot.key.itemId } != null &&
-                            PlatformServices.storage.countStacksByPredicate(dest) {
-                                ItemStack.isSameItemSameComponents(it, wanted)
-                            } > 0L
-                    }
-                } catch (_: Exception) { false }
-            }
-            if (!holds) return false
+    /** Most whole batches, up to [upTo], the joint simulate fits. One simulate when not even
+     *  one batch fits and two when all of [upTo] does, otherwise a binary search between. */
+    private fun jointCap(level: ServerLevel, slots: List<StepSlot>, upTo: Long): Long {
+        if (upTo <= 0L || !stepFits(level, slots, 1L)) return 0L
+        if (upTo == 1L || stepFits(level, slots, upTo)) return upTo
+        var lo = 1L   // fits
+        var hi = upTo // doesn't
+        while (hi - lo > 1L) {
+            val mid = lo + (hi - lo) / 2L
+            if (stepFits(level, slots, mid)) lo = mid else hi = mid
         }
-        return true
+        return lo
     }
 
     /**
