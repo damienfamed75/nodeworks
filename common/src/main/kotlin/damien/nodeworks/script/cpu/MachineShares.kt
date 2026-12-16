@@ -37,12 +37,13 @@ object MachineShares {
     private fun fillTier(tier: List<Int>, left: Long, caps: LongArray, already: LongArray, shares: LongArray): Long {
         // What machine i gets when the tier is filled to level l.
         fun given(i: Int, l: Long): Long = (l - already[i]).coerceIn(0L, caps[i])
-        // Total at level l, stopping once it passes [limit] so it can't overflow.
+        // Total at level l, or limit + 1 once it passes [limit], so it can't overflow.
         fun total(l: Long, limit: Long): Long {
             var t = 0L
             for (i in tier) {
-                t += given(i, l)
-                if (t > limit) return t
+                val g = given(i, l)
+                if (g > limit - t) return if (limit == Long.MAX_VALUE) limit else limit + 1L
+                t += g
             }
             return t
         }

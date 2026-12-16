@@ -195,7 +195,7 @@ object BlockProcessingHandler {
                     }
                 }
             }
-            if (sent <= 0L && !lost && bank.allProbed && bank.noneCanRun) {
+            if (sent <= 0L && !lost && bank.allProbed && bank.machines.indices.none { canRun(handlerLevel, bank.machines[it], bank.probeAt(it)) }) {
                 // Every block takes every input on paper, but none can take this recipe at all
                 // (a drawer locked to one item, a fluid tank): route as one pool, as before.
                 val outcome = sendSteps(handlerLevel, microSnapshot, cpu, handlerBE, api, slots, maxBatches, scoped = false)
@@ -248,26 +248,26 @@ object BlockProcessingHandler {
     }
 
     /**
-     * [cap]: most whole batches, up to the asked number, the machine looks to have room for.
+     * [cap]: most whole batches, up to the asked number, the machine has room for.
      * [priority]: the highest priority among its cards that take any of the inputs, so a
      * high-priority card on a side that refuses everything doesn't promote the machine.
-     * [canRun]: every input has a card whose block takes it now or already holds it. False
-     * for a block that can never run the recipe (a fluid tank, a drawer locked to another
-     * item), true for one that is only full.
+     * [slotTook]: per input, whether any of its cards took some on its own.
      */
-    private class MachineProbe(val cap: Long, val priority: Int, val canRun: Boolean)
+    private class MachineProbe(val cap: Long, val priority: Int, val slotTook: BooleanArray)
 
-    /** Each input checked on its own, so [MachineProbe.cap] is an upper bound: the step loop
-     *  still checks inputs together, and a machine that refuses its share passes it on. */
+    /**
+     * Each input is first checked on its own. A recipe with more than one input is then
+     * checked with the joint simulate, which places the inputs together, so inputs competing
+     * for one slot, or one taken only once another is in, read true: a machine that can't
+     * take a whole batch never counts as room, and is never handed a share it would refuse.
+     */
     private fun probeMachine(level: ServerLevel, slots: List<StepSlot>, maxBatches: Long): MachineProbe {
         var best = maxBatches
         var priority: Int? = null
-        var canRun = true
-        var anyTaken = false
-        for (slot in slots) {
+        val slotTook = BooleanArray(slots.size)
+        for ((s, slot) in slots.withIndex()) {
             val need = slot.perBatch * maxBatches
             var capacity = 0L
-            var holdsIt = false
             for (card in slot.cards) {
                 if (capacity >= need) break
                 val dest = NetworkStorageHelper.getStorage(level, card) ?: continue
@@ -278,28 +278,52 @@ object BlockProcessingHandler {
                     capacity += took
                     val p = (card.capability as? damien.nodeworks.card.StorageSideCapability)?.priority ?: 0
                     priority = maxOf(priority ?: p, p)
-                } else if (!holdsIt) {
-                    // Refused: full of this input already, or a block that never takes it.
-                    holdsIt = try {
-                        PlatformServices.storage.findFirstItem(dest) { it == slot.key.itemId } != null
-                    } catch (_: Exception) { false }
                 }
             }
-            if (capacity > 0L) anyTaken = true
-            if (capacity <= 0L && !holdsIt) canRun = false
+            slotTook[s] = capacity > 0L
             best = minOf(best, capacity / slot.perBatch)
         }
-        if (best <= 0L && anyTaken && canRun) {
-            // Some inputs fit but not all, each on its own. A machine that takes one input
-            // only once another is in reads low that way, so ask the joint simulate, which
-            // places the inputs together, halving down to one batch.
-            var n = maxBatches
+        if (slots.size > 1 && slotTook.any { it }) {
+            // Start from the per-input bound, or from the whole order when an input that is
+            // taken only after another read zero, and halve down to one batch.
+            var n = if (best > 0L) best else maxBatches
+            best = 0L
             while (n >= 1L) {
                 if (stepFits(level, slots, n)) { best = n; break }
                 n /= 2L
             }
         }
-        return MachineProbe(best.coerceAtLeast(0L), priority ?: 0, canRun)
+        return MachineProbe(best.coerceAtLeast(0L), priority ?: 0, slotTook)
+    }
+
+    /**
+     * Whether [machine] could ever run the recipe: it has room now, or each input has a card
+     * that takes it or a block already holding that exact item, data included. False for a
+     * block that can't take an input at all (a fluid tank, a drawer locked to another item),
+     * true for one that is only full. Asked only when nothing could be sent, and it stops at
+     * the first runnable machine, so a full bank scans one inventory per retry.
+     */
+    private fun canRun(level: ServerLevel, machine: Machine, probe: MachineProbe): Boolean {
+        if (probe.cap > 0L) return true
+        for ((s, slot) in machine.slots.withIndex()) {
+            if (probe.slotTook[s]) continue
+            val wanted = slot.ingredient.stack
+            val holds = slot.cards.any { card ->
+                val dest = NetworkStorageHelper.getStorage(level, card) ?: return@any false
+                try {
+                    if (slot.key.isPlain) {
+                        PlatformServices.storage.findFirstItem(dest) { it == slot.key.itemId } != null
+                    } else {
+                        PlatformServices.storage.findFirstItem(dest) { it == slot.key.itemId } != null &&
+                            PlatformServices.storage.countStacksByPredicate(dest) {
+                                ItemStack.isSameItemSameComponents(it, wanted)
+                            } > 0L
+                    }
+                } catch (_: Exception) { false }
+            }
+            if (!holds) return false
+        }
+        return true
     }
 
     /**
@@ -316,7 +340,9 @@ object BlockProcessingHandler {
         val refused = BooleanArray(machines.size)
 
         val allProbed: Boolean get() = probed == machines.size
-        val noneCanRun: Boolean get() = (0 until probed).none { probes[it]!!.canRun }
+
+        /** The probe of the probed machine at index [i]. */
+        fun probeAt(i: Int): MachineProbe = probes[i]!!
 
         private fun room(i: Int): Long = if (refused[i]) 0L else probes[i]!!.cap - taken[i]
 
@@ -355,14 +381,14 @@ object BlockProcessingHandler {
             }
         }
 
-        /** Shares of [left] batches over the probed machines, by index into [machines]. */
+        /** Shares of [left] batches over the probed machines, by index into [machines]; the
+         *  array covers only the probed prefix, every later machine gets nothing. */
         fun plan(left: Long): LongArray {
             val room = LongArray(probed) { room(it) }
             val priorities = IntArray(probed) { probes[it]!!.priority }
             // Balanced on what each machine already took this call, so a refusal's
             // leftovers even out the survivors instead of piling onto the first.
-            val shares = MachineShares.plan(left, room, priorities, taken.copyOf(probed))
-            return shares.copyOf(machines.size)
+            return MachineShares.plan(left, room, priorities, taken.copyOf(probed))
         }
     }
 
@@ -578,7 +604,12 @@ object BlockProcessingHandler {
             // Real insert accepted less than sim claimed (rare). Pull placed
             // items back so the slot's net effect on buffer + cards is zero.
             for ((card, amount) in committed) {
-                val storage = NetworkStorageHelper.getStorage(level, card) ?: continue
+                val storage = NetworkStorageHelper.getStorage(level, card)
+                if (storage == null) {
+                    // The block went away with the items in it: nothing to pull back.
+                    loss?.lost = true
+                    continue
+                }
                 // Variant-aware rollback so a sibling variant in the card
                 // can't be grabbed instead of the one we inserted.
                 val pulledStacks = try {
