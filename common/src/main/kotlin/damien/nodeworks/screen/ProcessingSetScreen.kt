@@ -625,6 +625,15 @@ class ProcessingSetScreen(
         }
     }
 
+    /** No item tooltip from a slot under the open dropdown, it would cover the list. */
+    override fun extractTooltip(graphics: GuiGraphicsExtractor, mouseX: Int, mouseY: Int) {
+        if (suggestionsOpen()) {
+            val (sx, sy, sw, sh) = suggestionBounds().toList()
+            if (mouseX in sx until sx + sw && mouseY in sy until sy + sh) return
+        }
+        super.extractTooltip(graphics, mouseX, mouseY)
+    }
+
     /** Vanilla stack-count badge, right-aligned, white w/ shadow, at the bottom-right
      *  of a 16×16 item cell. */
     private fun drawStackCountBadge(graphics: GuiGraphicsExtractor, sx: Int, sy: Int, count: Int) {
