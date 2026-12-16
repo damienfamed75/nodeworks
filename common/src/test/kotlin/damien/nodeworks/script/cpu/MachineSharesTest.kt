@@ -43,4 +43,22 @@ class MachineSharesTest {
     fun neverPlansMoreThanTheMachinesTake() {
         assertArrayEquals(longArrayOf(3, 4), plan(100, longArrayOf(3, 4)))
     }
+
+    @Test
+    fun leftoversEvenOutWhatEachMachineAlreadyTook() {
+        // Four batches over three machines went 2, 1, 1 and the third refused its one:
+        // the leftover batch goes to the machine with fewer, not the first.
+        assertArrayEquals(
+            longArrayOf(0, 1, 0),
+            MachineShares.plan(1, longArrayOf(62, 63, 0), IntArray(3), longArrayOf(2, 1, 0)),
+        )
+    }
+
+    @Test
+    fun levelsMachinesThatStartUneven() {
+        assertArrayEquals(
+            longArrayOf(1, 3, 5),
+            MachineShares.plan(9, LongArray(3) { 64 }, IntArray(3), longArrayOf(4, 2, 0)),
+        )
+    }
 }

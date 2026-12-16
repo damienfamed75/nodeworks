@@ -154,7 +154,7 @@ object BlockProcessingHandler {
         // furnaces cooks 40 batches five apiece instead of all 40 in the first furnace,
         // and no batch is ever split across two blocks. Only when no block takes every
         // input (one chest per ingredient) are the cards filled as one pool, as before.
-        val machines = machineGroups(slots)
+        val machines = machineGroups(handlerLevel, slots)
         var sent = 0L
         var reason: String? = null
         var full = false
@@ -174,7 +174,9 @@ object BlockProcessingHandler {
             var allRefusalsFull = true
             while (sent < maxBatches) {
                 val room = LongArray(machines.size) { i -> if (refused[i]) 0L else probes[i].cap - taken[i] }
-                val shares = MachineShares.plan(maxBatches - sent, room, priorities)
+                // Balanced on what each machine already took this call, so a refusal's
+                // leftovers even out the survivors instead of piling onto the first.
+                val shares = MachineShares.plan(maxBatches - sent, room, priorities, taken)
                 if (shares.all { it <= 0L }) break
                 for ((i, machine) in machines.withIndex()) {
                     if (shares[i] <= 0L) continue
@@ -189,9 +191,24 @@ object BlockProcessingHandler {
                     }
                 }
             }
-            // Nothing sent: every machine either refused or showed no room for a batch,
-            // which is a full machine bank unless a refusal said otherwise.
-            full = if (anyRefused) allRefusalsFull else true
+            if (sent <= 0L) {
+                // The probe checks each input on its own, which can read low for a machine
+                // that takes one input only once another is in. Before calling the bank
+                // full, each machine it saw no room in gets one batch through the joint
+                // simulate, which moves nothing unless the whole batch fits.
+                for (i in machines.indices.sortedByDescending { priorities[it] }) {
+                    if (refused[i] || probes[i].cap > 0L) continue
+                    val outcome = sendSteps(handlerLevel, microSnapshot, cpu, handlerBE, api, machines[i].slots, 1L, scoped = true)
+                    sent += outcome.sent
+                    if (outcome.sent > 0L) break
+                    anyRefused = true
+                    if (reason == null) reason = outcome.reason
+                    if (!outcome.full) allRefusalsFull = false
+                }
+            }
+            // Nothing sent: every machine refused, which is a full machine bank unless a
+            // refusal said otherwise.
+            full = !anyRefused || allRefusalsFull
         }
         if (sent <= 0L) {
             return BatchInvoke(InvokeResult.Retry(reason ?: "the machine has no room for even one batch of '${api.name}'", machineFull = full), 0L)
@@ -215,9 +232,14 @@ object BlockProcessingHandler {
     /** The machines, in card priority order, that have a card for every input, so each can
      *  run a whole batch on its own. Inputs split over blocks that no single block covers
      *  (one chest per ingredient) give none, and are then routed as one pool. */
-    private fun machineGroups(slots: List<StepSlot>): List<Machine> {
+    private fun machineGroups(level: ServerLevel, slots: List<StepSlot>): List<Machine> {
         if (slots.isEmpty()) return emptyList()
-        val bySlot = slots.map { slot -> slot.cards.groupBy { it.capability.adjacentPos } }
+        // A card facing a block with no item storage (a fluid tank) can't take a batch, so it
+        // doesn't make its block a machine, and can't hide the pooled route behind it.
+        val bySlot = slots.map { slot ->
+            slot.cards.filter { NetworkStorageHelper.getStorage(level, it) != null }
+                .groupBy { it.capability.adjacentPos }
+        }
         val order = LinkedHashSet<net.minecraft.core.BlockPos>()
         for (cards in bySlot) order += cards.keys
         return order.filter { pos -> bySlot.all { pos in it } }.map { pos ->
