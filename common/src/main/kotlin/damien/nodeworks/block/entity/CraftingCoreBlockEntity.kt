@@ -399,6 +399,16 @@ class CraftingCoreBlockEntity(
         val outputsPerOp: List<Int> = emptyList(),
         /** Optional outputs still being collected. */
         val optionals: List<ResumeOutput> = emptyList(),
+        /** Dimension [pullTargets] are in, which is the handler's and not always the CPU's
+         *  (a recipe from a Receiver Antenna). Null for saves from before it was recorded,
+         *  which resume in the CPU's dimension. */
+        val dimension: net.minecraft.resources.ResourceKey<net.minecraft.world.level.Level>? = null,
+        /** The slots each of [pullTargets] is limited to, by index, null for the whole
+         *  inventory. Empty when no target has a limit, or for older saves. */
+        val pullSlots: List<Set<Int>?> = emptyList(),
+        /** The handler block that takes one job at a time this job holds, so a reload can
+         *  hold it again before anything else runs. Null when it holds none. */
+        val heldHandler: net.minecraft.core.GlobalPos? = null,
     )
 
     /** Keyed by Operation.id. Persisted across save/load. */
@@ -427,7 +437,20 @@ class CraftingCoreBlockEntity(
      *  as the machine takes at once. [inFlight] batches are in the machine. [fit] is the chunk
      *  size a Lua handler tries next, 0 to try everything left. Saved so a reload mid-request
      *  carries on with the remaining chunks. */
-    data class ChunkProgress(val total: Long, val done: Long, val inFlight: Long, val fit: Long = 0L)
+    data class ChunkProgress(val total: Long, val done: Long, val inFlight: Long, val fit: Long = 0L) {
+        /** Batches not yet done, at least one while the record exists. */
+        val left: Long get() = (total - done).coerceAtLeast(1L)
+
+        /** Batches the next parallel call tries: what is left, capped by [fit] when set. */
+        val nextChunk: Long get() = if (fit > 0L) minOf(left, fit) else left
+
+        /** The record once the [inFlight] batches are counted as done, or null when that
+         *  finishes the op. */
+        fun finishInFlight(): ChunkProgress? {
+            val doneNow = done + inFlight
+            return if (doneNow >= total) null else copy(done = doneNow, inFlight = 0L)
+        }
+    }
 
     /** Keyed by Operation.id. Persisted across save/load. */
     val opChunkProgress: MutableMap<Int, ChunkProgress> = mutableMapOf()
@@ -913,6 +936,19 @@ class CraftingCoreBlockEntity(
     override fun setLevel(level: net.minecraft.world.level.Level) {
         super.setLevel(level)
         if (level is ServerLevel) {
+            // Jobs still in their machines hold their handlers again right away, before this
+            // or any other CPU dispatches, so no other recipe goes into a busy machine. The
+            // resumed job takes the claim over when it polls; until then nothing completes it.
+            for ((opId, info) in opResumeInfo) {
+                val held = info.heldHandler ?: continue
+                damien.nodeworks.script.cpu.HandlerReservations.reserve(
+                    held.dimension(), held.pos(),
+                    damien.nodeworks.script.cpu.HandlerReservations.Holder(
+                        net.minecraft.core.GlobalPos.of(level.dimension(), worldPosition), opId,
+                        damien.nodeworks.script.CraftingHelper.PendingHandlerJob(),
+                    ),
+                )
+            }
             NodeConnectionHelper.trackNode(level, worldPosition)
             NodeConnectionHelper.queueRevalidation(level, worldPosition)
             // Defer recalc, neighbors may not be loaded yet.
@@ -926,11 +962,13 @@ class CraftingCoreBlockEntity(
                 opResumeInfo.isEmpty() && scheduler.currentPlan == null
             ) {
                 resumeScheduled = true
-                // Defer 2 seconds (40 ticks) to ensure chunk neighbors are loaded
+                // Defer 2 seconds (40 ticks) to ensure chunk neighbors are loaded. Counted
+                // from now: the scheduler's clock runs on across worlds in one session.
+                val resumeAt = damien.nodeworks.script.ResumeScheduler.scheduler.currentTick + 40
                 damien.nodeworks.script.ResumeScheduler.scheduler.addPendingJob(
                     damien.nodeworks.script.SchedulerImpl.PendingJob(
                         pollFn = pollFnResume@{
-                            if (damien.nodeworks.script.ResumeScheduler.scheduler.currentTick < 40) return@pollFnResume false
+                            if (damien.nodeworks.script.ResumeScheduler.scheduler.currentTick < resumeAt) return@pollFnResume false
                             resumePendingJobs()
                             true
                         },
@@ -1089,10 +1127,27 @@ class CraftingCoreBlockEntity(
         }
     }
 
+    /** Set when this entity goes away because its chunk unloads, see [onChunkUnloaded]. */
+    private var chunkUnloading = false
+
+    /** NeoForge's `IBlockEntityExtension.onChunkUnloaded`, called just before [setRemoved]
+     *  when the chunk unloads. This module compiles against vanilla, so it is not marked
+     *  `override`; the matching name and signature still take over NeoForge's empty default
+     *  at runtime. Should that ever stop matching, an unload simply frees the handlers. */
+    fun onChunkUnloaded() {
+        chunkUnloading = true
+    }
+
     override fun setRemoved() {
         damien.nodeworks.render.NodeConnectionRenderer.trackConnectable(level, worldPosition, false)
         val lvl = level
         if (lvl is ServerLevel) {
+            // Unloaded with its chunk: its items are still in the machines, so keep the
+            // handlers held until it loads again and resumes. Removed any other way (broken,
+            // /setblock, a structure), it is gone, so free them.
+            val owner = net.minecraft.core.GlobalPos.of(lvl.dimension(), worldPosition)
+            if (chunkUnloading) damien.nodeworks.script.cpu.HandlerReservations.holdAll(owner)
+            else damien.nodeworks.script.cpu.HandlerReservations.releaseAll(owner)
             NodeConnectionHelper.removeAllConnections(lvl, this)
             NodeConnectionHelper.untrackNode(lvl, worldPosition)
         }
@@ -1166,6 +1221,11 @@ class CraftingCoreBlockEntity(
                 val c = list.addChild()
                 c.putInt("op", opId)
                 c.putString("api", info.processingApiName)
+                info.dimension?.let { c.putString("dim", it.identifier().toString()) }
+                info.heldHandler?.let {
+                    c.putString("hdim", it.dimension().identifier().toString())
+                    c.putLong("hpos", it.pos().asLong())
+                }
                 val outsList = c.childrenList("outputs")
                 for ((i, out) in info.outputs.withIndex()) {
                     val (template, ct) = out
@@ -1184,10 +1244,12 @@ class CraftingCoreBlockEntity(
                     }
                 }
                 val tgtsList = c.childrenList("targets")
-                for ((pos, face) in info.pullTargets) {
+                for ((i, target) in info.pullTargets.withIndex()) {
+                    val (pos, face) = target
                     val t = tgtsList.addChild()
                     t.putLong("p", pos.asLong())
                     t.putInt("f", face.ordinal)
+                    info.pullSlots.getOrNull(i)?.let { t.putIntArray("slots", it.toIntArray()) }
                 }
             }
         }
@@ -1316,14 +1378,24 @@ class CraftingCoreBlockEntity(
                 optionals += ResumeOutput(stack, o.getLongOr("ct", 0L), o.getIntOr("op", 1))
             }
             val targets = ArrayList<Pair<BlockPos, net.minecraft.core.Direction>>()
+            val targetSlots = ArrayList<Set<Int>?>()
             for (t in c.childrenListOrEmpty("targets")) {
                 val p = t.getLongOr("p", 0L)
                 val f = t.getIntOr("f", 0)
                 val faces = net.minecraft.core.Direction.entries
                 if (f !in faces.indices) continue
                 targets += BlockPos.of(p) to faces[f]
+                targetSlots += t.getIntArray("slots").map { it.toSet() }.orElse(null)
             }
-            opResumeInfo[opId] = OpResumeInfo(api, outputs, targets, outputsPerOp, optionals)
+            val dimension = c.getStringOr("dim", "").takeIf { it.isNotEmpty() }
+                ?.let { net.minecraft.resources.Identifier.tryParse(it) }
+                ?.let { net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.DIMENSION, it) }
+            val pullSlots = if (targetSlots.all { it == null }) emptyList() else targetSlots
+            val heldHandler = c.getStringOr("hdim", "").takeIf { it.isNotEmpty() }
+                ?.let { net.minecraft.resources.Identifier.tryParse(it) }
+                ?.let { net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.DIMENSION, it) }
+                ?.let { net.minecraft.core.GlobalPos.of(it, BlockPos.of(c.getLongOr("hpos", 0L))) }
+            opResumeInfo[opId] = OpResumeInfo(api, outputs, targets, outputsPerOp, optionals, dimension, pullSlots, heldHandler)
         }
         // Defensive cleanup: opResumeInfo entries reference op IDs that only mean anything
         // within the loaded scheduler plan. If no plan (or different ops), drop them.
@@ -1331,6 +1403,8 @@ class CraftingCoreBlockEntity(
         if (opResumeInfo.keys.any { it !in planOpIds }) {
             opResumeInfo.keys.retainAll(planOpIds)
         }
+        // A finished op's record would never be polled again, and would hold its handler.
+        opResumeInfo.keys.removeAll(scheduler.completedOpIds)
         opChunkProgress.clear()
         for (c in input.childrenListOrEmpty("opChunkProgress")) {
             val opId = c.getIntOr("op", -1)

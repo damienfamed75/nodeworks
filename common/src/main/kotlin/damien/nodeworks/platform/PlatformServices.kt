@@ -324,6 +324,11 @@ interface StorageService {
     fun simulateInsertStack(dest: ItemStorageHandle, stack: ItemStack): Long =
         simulateInsertItem(dest, stack.item, stack.count.toLong())
 
+    /** Run [block] with an [InsertSimulation] whose inserts are all simulated together and
+     *  discarded afterwards, so each one sees the room the earlier ones used, across every
+     *  destination, two handles onto one machine included. The default joins nothing. */
+    fun <T> simulateInserts(block: (InsertSimulation) -> T): T = block(InsertSimulation.NONE)
+
     /**
      * Spreads the source's stacks evenly over the targets, a stack at a time, so 32 logs
      * over four furnaces land 8, 8, 8, 8 and 30 land 8, 8, 7, 7 with the extras going to
@@ -669,6 +674,18 @@ data class FluidInfo(
 
 /** Opaque handle to an item storage, platform-specific implementation. */
 interface ItemStorageHandle
+
+/** Inserts simulated together, see [StorageService.simulateInserts]. Only valid inside
+ *  that call. */
+fun interface InsertSimulation {
+    /** How much of [stack] [dest] takes, inserted the way a real insert would, given every
+     *  earlier insert of this simulation. Null when [dest] can't join the simulation. */
+    fun insert(dest: ItemStorageHandle, stack: ItemStack): Long?
+
+    companion object {
+        val NONE = InsertSimulation { _, _ -> null }
+    }
+}
 
 /** Opaque handle to a fluid storage, platform-specific implementation. */
 interface FluidStorageHandle

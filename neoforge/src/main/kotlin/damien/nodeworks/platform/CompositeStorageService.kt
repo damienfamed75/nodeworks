@@ -131,6 +131,11 @@ class CompositeStorageService(private val base: NeoForgeStorageService) : Storag
         return if (a != null) Ae2Storage.simulateInsertStacks(a, listOf(stack)) else base.simulateInsertStack(dest, stack)
     }
 
+    override fun <T> simulateInserts(block: (InsertSimulation) -> T): T =
+        base.simulateInserts { sim ->
+            block(InsertSimulation { dest, stack -> if (ae2(dest) != null) null else sim.insert(dest, stack) })
+        }
+
     override fun countStacksByPredicate(storage: ItemStorageHandle, filter: (ItemStack) -> Boolean): Long {
         val a = ae2(storage)
         return if (a != null) Ae2Storage.countStacksByPredicate(a, filter) else base.countStacksByPredicate(storage, filter)
