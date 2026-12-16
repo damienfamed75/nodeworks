@@ -24,8 +24,14 @@ data class MultiProcessingHandlerOpenData(
     val tags: List<TagEntry> = emptyList(),
 ) {
     /** One Processing Set on the parent network. [claimedBy] names what else handles
-     *  it, a script or another handler block, and is empty when it is free. */
-    data class SetEntry(val set: ProcessingHandlerOpenData.AvailableSet, val claimedBy: String)
+     *  it, a script or another handler block, and is empty when it is free. [recipeTag]
+     *  is the set's tag when the set sits in this network's own storage, empty for an
+     *  untagged set and for one an antenna brings in, which no tag here can reach. */
+    data class SetEntry(
+        val set: ProcessingHandlerOpenData.AvailableSet,
+        val claimedBy: String,
+        val recipeTag: String = "",
+    )
 
     /** One recipe tag on the parent network: how many sets carry it, the first few of
      *  their outputs to draw, and who else owns the tag, empty when nobody does. */
@@ -59,7 +65,7 @@ data class MultiProcessingHandlerOpenData(
                     repeat(setCount) {
                         val set = ProcessingHandlerOpenData.decodeSet(buf)
                         val claimedBy = buf.readUtf(MAX_CLAIM)
-                        sets.add(SetEntry(set, claimedBy))
+                        sets.add(SetEntry(set, claimedBy, buf.readUtf(RecipeTags.MAX_LENGTH)))
                     }
                     val tagMode = buf.readBoolean()
                     val boundTag = buf.readUtf(RecipeTags.MAX_LENGTH)
@@ -86,6 +92,7 @@ data class MultiProcessingHandlerOpenData(
                     for (entry in data.sets.take(MAX_SETS_ON_WIRE)) {
                         ProcessingHandlerOpenData.encodeSet(buf, entry.set)
                         buf.writeUtf(entry.claimedBy, MAX_CLAIM)
+                        buf.writeUtf(entry.recipeTag, RecipeTags.MAX_LENGTH)
                     }
                     buf.writeBoolean(data.tagMode)
                     buf.writeUtf(data.boundTag, RecipeTags.MAX_LENGTH)

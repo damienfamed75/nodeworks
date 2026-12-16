@@ -37,10 +37,12 @@ import net.minecraft.world.item.DyeColor
  * already owns, and every unchecked row once the cap is reached, are greyed with the
  * reason on hover. Below the list sit the input and output channel swatches.
  *
- * The mode button beside the search box switches to Tags mode, where the list holds
- * the recipe tags on the parent network instead, one short row per tag with its
- * sets' outputs. One tag can be checked, and it hands every set carrying it to this
- * Handler. Checking another tag moves the check, there is no counter in this mode.
+ * The mode button beside the search box switches to Tags mode. With no tag picked the
+ * list holds the recipe tags on the parent network, one short row per tag with its
+ * sets' outputs, and clicking one makes it this Handler's tag. With a tag picked the
+ * search box gives way to a chip naming it, a click on the chip drops the tag, and the
+ * list shows every set carrying it, drawn as in Recipes mode. A set a script or another
+ * handler picked on its own stays greyed there, it is not run by the tag.
  *
  * The bound list and channels are read live from the client block entity each frame.
  * The set list comes from the menu and is rebuilt only when a state sync arrives.
@@ -125,6 +127,8 @@ class MultiProcessingHandlerScreen(
     private var lastSearch: String? = null
 
     private var tagRows: List<MultiProcessingHandlerOpenData.TagEntry> = emptyList()
+    /** The sets carrying the picked tag, for the Tags view once a tag is picked. */
+    private var tagSetRows: List<Row> = emptyList()
     private var lastBoundTags: List<String> = emptyList()
     private var frameBoundTags: List<String> = emptyList()
     private var lastTagMode: Boolean? = null
@@ -211,9 +215,23 @@ class MultiProcessingHandlerScreen(
 
     private fun tagMode(): Boolean = entity()?.tagMode ?: menu.tagMode
 
-    /** The rows the list shows in the current mode, and how many fit. */
-    private fun rowCount(): Int = if (frameTagMode) tagRows.size else visible.size
-    private fun visibleRowSlots(): Int = if (frameTagMode) VISIBLE_TAG_ROWS else VISIBLE_ROWS
+    /** What the list shows: the sets of Recipes mode, the tags to pick from, or the
+     *  sets of the picked tag. */
+    private enum class View { RECIPES, TAG_PICK, TAG_SETS }
+
+    private fun view(): View = when {
+        !frameTagMode -> View.RECIPES
+        frameBoundTags.isEmpty() -> View.TAG_PICK
+        else -> View.TAG_SETS
+    }
+
+    /** The rows the list shows in the current view, and how many fit. */
+    private fun rowCount(): Int = when (view()) {
+        View.RECIPES -> visible.size
+        View.TAG_PICK -> tagRows.size
+        View.TAG_SETS -> tagSetRows.size
+    }
+    private fun visibleRowSlots(): Int = if (view() == View.TAG_PICK) VISIBLE_TAG_ROWS else VISIBLE_ROWS
 
     /** The mode as read once at the start of the frame. */
     private var frameTagMode = false
@@ -235,14 +253,18 @@ class MultiProcessingHandlerScreen(
         val mode = tagMode()
         frameTagMode = mode
         if (bound != lastBound || boundTags != lastBoundTags || searchText != lastSearch || mode != lastTagMode) {
-            if (mode != lastTagMode && lastTagMode != null) scroll = 0
+            if ((mode != lastTagMode && lastTagMode != null) || boundTags != lastBoundTags) scroll = 0
             lastBound = bound
             lastBoundTags = boundTags
             lastSearch = searchText
             lastTagMode = mode
             rebuildVisible(bound)
-            rebuildTagRows(boundTags)
+            rebuildTagRows()
+            rebuildTagSetRows(boundTags.firstOrNull())
         }
+        // The chip stands where the search box was once a tag is picked.
+        searchBox.visible = view() != View.TAG_SETS
+        if (!searchBox.visible) unfocusSearchBox()
         val be = entity() ?: return
         inputPicker?.let { if (!it.expanded && it.currentColor != be.inputChannel) it.setColor(be.inputChannel) }
         outputPicker?.let { if (!it.expanded && it.currentColor != be.outputChannel) it.setColor(be.outputChannel) }
@@ -265,15 +287,22 @@ class MultiProcessingHandlerScreen(
         scroll = scroll.coerceIn(0, maxScroll())
     }
 
-    /** Checked tags first, then by name. A bound tag no set carries any more stays so
-     *  it can be unchecked. */
-    private fun rebuildTagRows(boundTags: List<String>) {
+    /** The tags to pick from, by name. Only shown while no tag is picked, so a tag no
+     *  set carries any more has nothing to offer and stays out. */
+    private fun rebuildTagRows() {
         val query = searchText.trim().lowercase()
-        val boundSet = boundTags.toHashSet()
         tagRows = menu.tags
-            .filter { it.setCount > 0 || it.tag in boundSet }
+            .filter { it.setCount > 0 }
             .filter { query.isEmpty() || it.tag.contains(query) }
-            .sortedWith(compareBy({ it.tag !in boundSet }, { it.tag }))
+            .sortedBy { it.tag }
+        scroll = scroll.coerceIn(0, maxScroll())
+    }
+
+    /** Every set carrying [tag], the ones this tag runs first, then by output name. */
+    private fun rebuildTagSetRows(tag: String?) {
+        tagSetRows = if (tag == null) emptyList() else rows
+            .filter { it.entry.recipeTag == tag }
+            .sortedWith(compareBy({ it.entry.claimedBy.isNotEmpty() }, { it.sortKey }, { it.entry.set.name }))
         scroll = scroll.coerceIn(0, maxScroll())
     }
 
@@ -292,7 +321,14 @@ class MultiProcessingHandlerScreen(
         NineSlice.drawTitleBar(graphics, font, title, leftPos, topPos, imageWidth, TOP_BAR_H, networkColor)
         drawCounter(graphics)
         drawModeButton(graphics, mouseX, mouseY)
-        if (frameTagMode) drawTagList(graphics, mouseX, mouseY) else drawList(graphics, mouseX, mouseY)
+        when (view()) {
+            View.RECIPES -> drawList(graphics, mouseX, mouseY)
+            View.TAG_PICK -> drawTagList(graphics, mouseX, mouseY)
+            View.TAG_SETS -> {
+                drawTagChip(graphics, mouseX, mouseY)
+                drawTagSetList(graphics, mouseX, mouseY)
+            }
+        }
         drawFooter(graphics, mouseX, mouseY)
     }
 
@@ -327,7 +363,7 @@ class MultiProcessingHandlerScreen(
         if (hover) queueTooltip(
             mouseX, mouseY,
             if (frameTagMode) "Mode: Tags" else "Mode: Recipes",
-            if (frameTagMode) "Handles every set carrying the checked tag" else "Handles each checked set",
+            if (frameTagMode) "Handles every set carrying the picked tag" else "Handles each checked set",
             "Click to switch, each mode keeps its own choice",
         )
     }
@@ -351,10 +387,7 @@ class MultiProcessingHandlerScreen(
 
         for (visibleIdx in 0 until VISIBLE_ROWS) {
             val rowY = interiorY + visibleIdx * ROW_H
-            (if (visibleIdx % 2 == 0) NineSlice.ROW_HIGHLIGHT else NineSlice.ROW).draw(graphics, interiorX, rowY, interiorW, ROW_H)
-            if (visibleIdx < VISIBLE_ROWS - 1) {
-                NineSlice.SEPARATOR.draw(graphics, interiorX, rowY + ROW_H - 2, interiorW, 3)
-            }
+            drawRowBackground(graphics, interiorX, rowY, interiorW, visibleIdx, VISIBLE_ROWS, ROW_H)
             val idx = scroll + visibleIdx
             if (idx >= visible.size) continue
             val row = visible[idx]
@@ -366,22 +399,7 @@ class MultiProcessingHandlerScreen(
                 else -> null
             }
             val rowBottom = rowY + ROW_H - SEPARATOR_OVERLAP
-
-            val boxX = interiorX + CHECK_PAD
-            val boxY = rowY + (ROW_H - SEPARATOR_OVERLAP - CHECK_SIZE) / 2
-            NineSlice.SLOT.draw(graphics, boxX, boxY, CHECK_SIZE, CHECK_SIZE)
-            if (checked) Icons.CHECKMARK.draw(graphics, boxX + 1, boxY + 1, CHECK_SIZE - 2)
-
-            val gridX = boxX + CHECK_SIZE + 4
-            val textY = rowY + (ROW_H - SEPARATOR_OVERLAP - font.lineHeight) / 2 + 1
-            val missing = row.entry.set.inputs.isEmpty() && row.entry.set.outputs.isEmpty()
-            if (missing) {
-                graphics.drawString(font, "Recipe missing", gridX + 2, textY, MISSING_RED)
-            } else {
-                RecipeGridRenderer.drawHorizontal(
-                    graphics, font, gridX, rowY, RecipeGridRenderer.HORIZONTAL_W, ROW_H - SEPARATOR_OVERLAP, row.entry.set,
-                )
-            }
+            val missing = drawSetRow(graphics, row, interiorX, rowY, checked)
 
             val hover = mouseX in interiorX until interiorX + interiorW && mouseY in rowY until rowBottom
             if (reason != null) {
@@ -401,17 +419,98 @@ class MultiProcessingHandlerScreen(
         }
 
         if (visible.isEmpty()) {
-            val text = if (rows.isEmpty()) "No Processing Sets." else "No matches."
-            val bottom = interiorY + VISIBLE_ROWS * ROW_H - SEPARATOR_OVERLAP + 2
-            graphics.fill(interiorX, interiorY, interiorX + interiorW + 1, bottom, 0x80000000.toInt())
-            graphics.drawString(
-                font, text,
-                interiorX + (interiorW - font.width(text)) / 2,
-                interiorY + (bottom - interiorY - font.lineHeight) / 2,
-                WHITE,
-            )
+            drawEmptyNote(graphics, if (rows.isEmpty()) "No Processing Sets." else "No matches.", VISIBLE_ROWS * ROW_H)
         }
 
+        drawScrollbar(graphics, mouseX, mouseY)
+    }
+
+    private fun drawRowBackground(
+        graphics: GuiGraphicsExtractor, x: Int, rowY: Int, w: Int, visibleIdx: Int, slots: Int, rowH: Int,
+    ) {
+        (if (visibleIdx % 2 == 0) NineSlice.ROW_HIGHLIGHT else NineSlice.ROW).draw(graphics, x, rowY, w, rowH)
+        if (visibleIdx < slots - 1) NineSlice.SEPARATOR.draw(graphics, x, rowY + rowH - 2, w, 3)
+    }
+
+    /** A set row's checkbox and recipe strip, as both set lists draw it. Returns
+     *  whether the set has left the network, drawn as a note in place of the strip. */
+    private fun drawSetRow(graphics: GuiGraphicsExtractor, row: Row, interiorX: Int, rowY: Int, checked: Boolean): Boolean {
+        val boxX = interiorX + CHECK_PAD
+        val boxY = rowY + (ROW_H - SEPARATOR_OVERLAP - CHECK_SIZE) / 2
+        NineSlice.SLOT.draw(graphics, boxX, boxY, CHECK_SIZE, CHECK_SIZE)
+        if (checked) Icons.CHECKMARK.draw(graphics, boxX + 1, boxY + 1, CHECK_SIZE - 2)
+
+        val gridX = boxX + CHECK_SIZE + 4
+        val textY = rowY + (ROW_H - SEPARATOR_OVERLAP - font.lineHeight) / 2 + 1
+        val missing = row.entry.set.inputs.isEmpty() && row.entry.set.outputs.isEmpty()
+        if (missing) {
+            graphics.drawString(font, "Recipe missing", gridX + 2, textY, MISSING_RED)
+        } else {
+            RecipeGridRenderer.drawHorizontal(
+                graphics, font, gridX, rowY, RecipeGridRenderer.HORIZONTAL_W, ROW_H - SEPARATOR_OVERLAP, row.entry.set,
+            )
+        }
+        return missing
+    }
+
+    /** Darkens the list and centres [text] on it, for a list with nothing to show. */
+    private fun drawEmptyNote(graphics: GuiGraphicsExtractor, text: String, rowsH: Int) {
+        val (interiorX, interiorY, interiorW, _) = listInterior().toList()
+        val bottom = interiorY + rowsH - SEPARATOR_OVERLAP + 2
+        graphics.fill(interiorX, interiorY, interiorX + interiorW + 1, bottom, 0x80000000.toInt())
+        graphics.drawString(
+            font, text,
+            interiorX + (interiorW - font.width(text)) / 2,
+            interiorY + (bottom - interiorY - font.lineHeight) / 2,
+            WHITE,
+        )
+    }
+
+    /** The chip naming the picked tag, where the search box and counter sit in the other views. */
+    private fun tagChipBounds(): IntArray =
+        intArrayOf(leftPos + SEARCH_X, topPos + SEARCH_Y, SEARCH_W, SEARCH_H)
+
+    private fun drawTagChip(graphics: GuiGraphicsExtractor, mouseX: Int, mouseY: Int) {
+        val tag = frameBoundTags.firstOrNull() ?: return
+        val (cx, cy, cw, ch) = tagChipBounds().toList()
+        val hover = mouseX in cx until cx + cw && mouseY in cy until cy + ch
+        (if (hover) NineSlice.BUTTON_HOVER else NineSlice.BUTTON).draw(graphics, cx, cy, cw, ch)
+        val xSize = 8
+        Icons.X.draw(graphics, cx + cw - 3 - xSize, cy + (ch - xSize) / 2, xSize)
+        val textY = cy + (ch - font.lineHeight) / 2 + 1
+        val label = "Tag: "
+        graphics.drawString(font, label, cx + 4, textY, LABEL_GRAY)
+        val nameX = cx + 4 + font.width(label)
+        graphics.drawString(font, font.plainSubstrByWidth(tag, cx + cw - 5 - xSize - nameX), nameX, textY, WHITE)
+        if (hover) queueTooltip(mouseX, mouseY, tag, "Click to drop this tag and pick another")
+    }
+
+    /** The sets the picked tag hands to this Handler, drawn as the Recipes list draws
+     *  them. Nothing here is clickable, the tag decides which sets belong. */
+    private fun drawTagSetList(graphics: GuiGraphicsExtractor, mouseX: Int, mouseY: Int) {
+        NineSlice.PANEL_INSET.draw(graphics, leftPos + OUTER_PAD, topPos + LIST_Y, LIST_W, LIST_H)
+        val (interiorX, interiorY, interiorW, _) = listInterior().toList()
+        val tag = frameBoundTags.firstOrNull() ?: return
+        for (visibleIdx in 0 until VISIBLE_ROWS) {
+            val rowY = interiorY + visibleIdx * ROW_H
+            drawRowBackground(graphics, interiorX, rowY, interiorW, visibleIdx, VISIBLE_ROWS, ROW_H)
+            val idx = scroll + visibleIdx
+            if (idx >= tagSetRows.size) continue
+            val row = tagSetRows[idx]
+            val claimedBy = row.entry.claimedBy
+            val handled = claimedBy.isEmpty()
+            drawSetRow(graphics, row, interiorX, rowY, handled)
+            val rowBottom = rowY + ROW_H - SEPARATOR_OVERLAP
+            val hover = mouseX in interiorX until interiorX + interiorW && mouseY in rowY until rowBottom
+            if (!handled) {
+                graphics.fill(interiorX, rowY, interiorX + interiorW, rowBottom, DISABLED_OVERLAY)
+                if (hover) queueTooltip(mouseX, mouseY, "Handled by $claimedBy", "It was picked on its own, so the tag does not run it")
+            } else if (hover) {
+                graphics.fill(interiorX, rowY, interiorX + interiorW, rowBottom, HOVER_OVERLAY)
+                queueTooltip(mouseX, mouseY, "Handled through the tag $tag")
+            }
+        }
+        if (tagSetRows.isEmpty()) drawEmptyNote(graphics, "No set carries this tag.", VISIBLE_ROWS * ROW_H)
         drawScrollbar(graphics, mouseX, mouseY)
     }
 
@@ -421,26 +520,15 @@ class MultiProcessingHandlerScreen(
         NineSlice.PANEL_INSET.draw(graphics, panelX, panelY, LIST_W, LIST_H)
         val (interiorX, interiorY, interiorW, _) = listInterior().toList()
 
-        val current = frameBoundTags.firstOrNull()
-
         for (visibleIdx in 0 until VISIBLE_TAG_ROWS) {
             val rowY = interiorY + visibleIdx * TAG_ROW_H
-            (if (visibleIdx % 2 == 0) NineSlice.ROW_HIGHLIGHT else NineSlice.ROW).draw(graphics, interiorX, rowY, interiorW, TAG_ROW_H)
-            if (visibleIdx < VISIBLE_TAG_ROWS - 1) {
-                NineSlice.SEPARATOR.draw(graphics, interiorX, rowY + TAG_ROW_H - 2, interiorW, 3)
-            }
+            drawRowBackground(graphics, interiorX, rowY, interiorW, visibleIdx, VISIBLE_TAG_ROWS, TAG_ROW_H)
             val idx = scroll + visibleIdx
             if (idx >= tagRows.size) continue
             val row = tagRows[idx]
-            val checked = row.tag == current
             val reason = if (row.claimedBy.isNotEmpty()) "Handled by ${row.claimedBy}" else null
             val rowBottom = rowY + TAG_ROW_H - SEPARATOR_OVERLAP
             val innerH = TAG_ROW_H - SEPARATOR_OVERLAP
-
-            val boxX = interiorX + CHECK_PAD
-            val boxY = rowY + (innerH - CHECK_SIZE) / 2
-            NineSlice.SLOT.draw(graphics, boxX, boxY, CHECK_SIZE, CHECK_SIZE)
-            if (checked) Icons.CHECKMARK.draw(graphics, boxX + 1, boxY + 1, CHECK_SIZE - 2)
 
             // Right side: the count, and before it a few of the sets' outputs.
             val textY = rowY + (innerH - font.lineHeight) / 2 + 1
@@ -455,7 +543,7 @@ class MultiProcessingHandlerScreen(
                 iconX += 16
             }
 
-            val nameX = boxX + CHECK_SIZE + 4
+            val nameX = interiorX + 5
             val nameW = iconsStart - 4 - nameX
             graphics.drawString(font, font.plainSubstrByWidth(row.tag, nameW), nameX, textY, WHITE)
 
@@ -470,27 +558,12 @@ class MultiProcessingHandlerScreen(
                     1 -> "1 Processing Set"
                     else -> "${row.setCount} Processing Sets"
                 }
-                queueTooltip(
-                    mouseX, mouseY, row.tag, sets,
-                    when {
-                        checked -> "Click to stop handling"
-                        current != null -> "Click to handle this tag instead of $current"
-                        else -> "Click to handle every set with this tag"
-                    },
-                )
+                queueTooltip(mouseX, mouseY, row.tag, sets, "Click to handle every set with this tag")
             }
         }
 
         if (tagRows.isEmpty()) {
-            val text = if (menu.tags.isEmpty()) "No tagged Processing Sets." else "No matches."
-            val bottom = interiorY + VISIBLE_TAG_ROWS * TAG_ROW_H - SEPARATOR_OVERLAP + 2
-            graphics.fill(interiorX, interiorY, interiorX + interiorW + 1, bottom, 0x80000000.toInt())
-            graphics.drawString(
-                font, text,
-                interiorX + (interiorW - font.width(text)) / 2,
-                interiorY + (bottom - interiorY - font.lineHeight) / 2,
-                WHITE,
-            )
+            drawEmptyNote(graphics, if (menu.tags.isEmpty()) "No tagged Processing Sets." else "No matches.", VISIBLE_TAG_ROWS * TAG_ROW_H)
         }
         drawScrollbar(graphics, mouseX, mouseY)
     }
@@ -585,7 +658,7 @@ class MultiProcessingHandlerScreen(
         val my = event.mouseY.toInt()
 
         // A click anywhere but the search box gives the keyboard back to the screen.
-        val overSearch = mx in searchBox.x until searchBox.x + searchBox.width &&
+        val overSearch = searchBox.visible && mx in searchBox.x until searchBox.x + searchBox.width &&
             my in searchBox.y until searchBox.y + searchBox.height
         if (!overSearch) unfocusSearchBox()
         // Right click on the search box clears it.
@@ -602,6 +675,16 @@ class MultiProcessingHandlerScreen(
             return true
         }
 
+        if (view() == View.TAG_SETS) {
+            val (cx, cy, cw, ch) = tagChipBounds().toList()
+            val tag = frameBoundTags.firstOrNull()
+            if (tag != null && mx in cx until cx + cw && my in cy until cy + ch) {
+                playClickSound()
+                PlatformServices.clientNetworking.sendToServer(MultiProcessingHandlerToggleTagPayload(menu.devicePos, tag, false))
+                return true
+            }
+        }
+
         val (sbX, sbY, sbW, sbH) = scrollbarTrack().toList()
         if (mx in sbX until sbX + sbW && my in sbY until sbY + sbH) {
             if (rowCount() > visibleRowSlots()) {
@@ -612,15 +695,16 @@ class MultiProcessingHandlerScreen(
         }
 
         val (interiorX, interiorY, interiorW, interiorH) = listInterior().toList()
-        if (frameTagMode && mx in interiorX until interiorX + interiorW && my in interiorY until interiorY + interiorH) {
+        val overList = mx in interiorX until interiorX + interiorW && my in interiorY until interiorY + interiorH
+        if (overList && view() == View.TAG_SETS) return true
+        if (overList && view() == View.TAG_PICK) {
             val idx = scroll + (my - interiorY) / TAG_ROW_H
             if (idx < tagRows.size) {
                 val row = tagRows[idx]
-                val checked = row.tag in boundTags()
-                if (row.claimedBy.isEmpty()) {
+                if (row.claimedBy.isEmpty() && row.setCount > 0) {
                     playClickSound()
                     PlatformServices.clientNetworking.sendToServer(
-                        MultiProcessingHandlerToggleTagPayload(menu.devicePos, row.tag, !checked)
+                        MultiProcessingHandlerToggleTagPayload(menu.devicePos, row.tag, true)
                     )
                 }
             }
