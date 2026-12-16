@@ -1664,14 +1664,19 @@ class CpuOpExecutor(private val cpu: CraftingCoreBlockEntity) : CraftScheduler.O
         // may not cover the whole remainder from one kind of each input: then the call gets
         // what the machines' input cards take, and failing that one batch.
         var batches = remaining
-        var callInputs = dispatchInputs(op, apiMatch.api, inputs.map { it.count.toLong() * batches })
-        if (callInputs == null && apiMatch.api.metadataAny && batches > 1L) {
+        if (apiMatch.api.metadataAny && batches > 1L) {
+            // Kinds are picked for the call's demand, copies with data first. Picked for the
+            // whole remainder, only the plain bucket may cover it, and the copies an exact op
+            // later needs would go first; sized to what the input cards take, the copies
+            // with data go first as before. A probe that sees no room keeps the remainder.
             val probeInputs = pickInputKinds(inputs, inputs.map { it.count.toLong() }) ?: inputs
             val probed = BlockProcessingHandler.fittingBatches(apiMatch.api, handlerBE, remaining, probeInputs, channelKeys)
-            for (n in listOf(probed, 1L).filter { it in 1 until batches }.distinct()) {
-                callInputs = dispatchInputs(op, apiMatch.api, inputs.map { it.count.toLong() * n })
-                if (callInputs != null) { batches = n; break }
-            }
+            if (probed > 0L) batches = probed
+        }
+        var callInputs = dispatchInputs(op, apiMatch.api, inputs.map { it.count.toLong() * batches })
+        if (callInputs == null && batches > 1L) {
+            batches = 1L
+            callInputs = dispatchInputs(op, apiMatch.api, inputs.map { it.count.toLong() })
         }
         if (callInputs == null) {
             return BlockProcessingHandler.InvokeResult.Retry("the buffer can't cover '${apiMatch.api.name}' from one kind of each input")
@@ -1815,7 +1820,8 @@ class CpuOpExecutor(private val cpu: CraftingCoreBlockEntity) : CraftScheduler.O
             // Persisted template stacks carry variant components, so the
             // poll matches the exact output variant.
             outputs = resumeOutputs.map { it.first },
-            timeout = 6000,
+            // The recipe's own timeout when its Processing Set is still on the network.
+            timeout = snapshot.findProcessingApiByName(info.processingApiName)?.api?.timeout?.takeIf { it > 0 } ?: 6000,
             serial = false
         )
         val resumeJob = ProcessingJob(syntheticApi, cpu, lvl, scheduler, pending, resumeOutputs, op.id)

@@ -75,7 +75,15 @@ class BufferSource(
         val template = cpu.getBufferTemplate(key) ?: capturedTemplate
         val ok = if (template != null && !template.isEmpty) cpu.addToBuffer(template, count)
             else cpu.addToBuffer(key.itemId, count)
-        if (ok) remaining += count
+        if (!ok) {
+            // These items just left the buffer, so they go back even past its capacity
+            // (a buffer already over it from held outputs) rather than vanish.
+            val stack = template?.takeIf { !it.isEmpty }
+                ?: Identifier.tryParse(key.itemId)?.let { net.minecraft.world.item.ItemStack(BuiltInRegistries.ITEM.getValue(it)) }
+            if (stack == null || stack.isEmpty) return
+            cpu.addToBufferForced(stack, count, false)
+        }
+        remaining += count
     }
 
     companion object {

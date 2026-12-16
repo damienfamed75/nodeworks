@@ -83,6 +83,9 @@ class ProcessingJob(
     /** When the pending poll times out. */
     private var deadlineTick: Long = Long.MAX_VALUE
 
+    /** The tick the clocks last stood still for an unformed CPU. */
+    private var heldAtTick: Long = Long.MIN_VALUE
+
     /** The recipe's timeout, set when a poll is registered. */
     private var timeoutTicks: Long = 0L
 
@@ -254,6 +257,10 @@ class ProcessingJob(
             return true
         }
         if (cpu.isFormed) return false
+        // Each pull polls every tick, so the clocks stand still once per tick, not once per pull.
+        val now = scheduler.currentTick
+        if (heldAtTick == now) return true
+        heldAtTick = now
         if (deadlineTick != Long.MAX_VALUE) deadlineTick++
         for (pull in pulls) if (pull.timeoutAt != Long.MAX_VALUE) pull.timeoutAt++
         return true

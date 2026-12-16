@@ -437,7 +437,12 @@ object BlockProcessingHandler {
         while (sent < maxBatches) {
             val n = minOf(step, maxBatches - sent)
             if (!stepFits(handlerLevel, slots, n)) {
-                if (n > 1L) { step = 1L; continue }
+                if (n > 1L) {
+                    // The largest step that still fits, by binary search, rather than one
+                    // batch at a time: 63 batches of room take one step, not 63.
+                    val fits = jointCap(handlerLevel, slots, n - 1L, booleanArrayOf(true))
+                    if (fits > 0L) { step = fits; continue }
+                }
                 reason = "the machine has no room for another batch of '${api.name}'"
                 full = slots.all { it.cards.isNotEmpty() }
                 break
@@ -656,7 +661,9 @@ object BlockProcessingHandler {
                 for (stack in pulledStacks) {
                     if (stack.isEmpty) continue
                     val n = stack.count.toLong()
-                    cpu.addToBuffer(stack, n)
+                    // Back past capacity if need be: a buffer already over it from held
+                    // outputs must not turn a rollback into lost items.
+                    if (!cpu.addToBuffer(stack, n)) cpu.addToBufferForced(stack, n, false)
                     totalPulled += n
                 }
                 if (totalPulled < amount) {
@@ -816,7 +823,9 @@ object BlockProcessingHandler {
                 for (stack in pulledStacks) {
                     if (stack.isEmpty) continue
                     val n = stack.count.toLong()
-                    cpu.addToBuffer(stack, n)
+                    // Back past capacity if need be: a buffer already over it from held
+                    // outputs must not turn a rollback into lost items.
+                    if (!cpu.addToBuffer(stack, n)) cpu.addToBufferForced(stack, n, false)
                     stillNeeded -= n
                 }
             }
