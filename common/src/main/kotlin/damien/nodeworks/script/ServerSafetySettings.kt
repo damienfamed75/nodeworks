@@ -145,6 +145,10 @@ data class ServerSafetySettings(
      *  block's picker and its open packet reasonable, not about server load. */
     val multiHandlerMaxSets: Int = 16,
 
+    /** Recipe tags one Multi-Processing Handler in tag mode may own. A tag can stand for
+     *  any number of sets, so this is kept smaller than [multiHandlerMaxSets]. */
+    val multiHandlerMaxTags: Int = 4,
+
     /** Set of optional Lua standard libraries to load on engine startup. Default
      *  contains the full set of currently-shipped libs so vanilla / trusted
      *  servers behave like an unrestricted sandbox. Admins on hostile servers

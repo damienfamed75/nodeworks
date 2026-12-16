@@ -256,7 +256,12 @@ class DiagnosticToolItem(properties: Properties) : Item(properties) {
                 }
                 is damien.nodeworks.block.entity.MultiProcessingHandlerBlockEntity -> {
                     val names = entity.boundSetNames()
-                    details.add(if (names.isEmpty()) "Not bound" else "Recipes: ${names.size}")
+                    val tags = entity.boundRecipeTags()
+                    details.add(when {
+                        entity.tagMode -> if (tags.isEmpty()) "Not bound" else "Tags: ${tags.joinToString(", ")}"
+                        names.isEmpty() -> "Not bound"
+                        else -> "Recipes: ${names.size}"
+                    })
                     details.add(labelledChannelMarker("Inputs", damien.nodeworks.network.ChannelFilter.Color(entity.inputChannel)))
                     details.add(labelledChannelMarker("Outputs", damien.nodeworks.network.ChannelFilter.Color(entity.outputChannel)))
                     // The inspector draws each as a grid from the streamed Processing Sets.

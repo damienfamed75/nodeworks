@@ -33,6 +33,7 @@ object NodeworksServerConfig {
     val MAX_ITEM_MOVE_MS_PER_TICK_PER_NETWORK: ModConfigSpec.IntValue
     val MAX_CALLBACKS_PER_KIND: ModConfigSpec.IntValue
     val MULTI_HANDLER_MAX_SETS: ModConfigSpec.IntValue
+    val MULTI_HANDLER_MAX_TAGS: ModConfigSpec.IntValue
     val ENABLED_MODULES: ModConfigSpec.ConfigValue<List<String>>
     val DISABLED_METHODS: ModConfigSpec.ConfigValue<List<String>>
     val OBSERVER_DENIED_BLOCKS: ModConfigSpec.ConfigValue<List<String>>
@@ -320,6 +321,18 @@ object NodeworksServerConfig {
                 64,
             )
 
+        MULTI_HANDLER_MAX_TAGS = builder
+            .comment(
+                " Recipe tags one Multi-Processing Handler in Tags mode may own. Each tag",
+                " covers every Processing Set carrying it, however many there are."
+            )
+            .defineInRange(
+                "multiHandlerMaxTags",
+                ServerSafetySettings.Defaults.multiHandlerMaxTags,
+                1,
+                64,
+            )
+
         builder.pop()
         builder.pop()
         builder
@@ -474,6 +487,7 @@ object NodeworksServerConfig {
         maxItemMoveMsPerTickPerNetwork = MAX_ITEM_MOVE_MS_PER_TICK_PER_NETWORK.get().toLong(),
         maxCallbacksPerKind = MAX_CALLBACKS_PER_KIND.get(),
         multiHandlerMaxSets = MULTI_HANDLER_MAX_SETS.get(),
+        multiHandlerMaxTags = MULTI_HANDLER_MAX_TAGS.get(),
         enabledModules = ENABLED_MODULES.get().toSet(),
         disabledMethods = DISABLED_METHODS.get().toSet(),
         observerDeniedBlocks = OBSERVER_DENIED_BLOCKS.get().toList(),

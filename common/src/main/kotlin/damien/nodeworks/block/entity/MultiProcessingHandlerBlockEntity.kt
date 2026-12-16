@@ -25,6 +25,13 @@ class MultiProcessingHandlerBlockEntity(
 ) : ProcessingHandlerBlockEntity(ModBlockEntities.MULTI_PROCESSING_HANDLER, pos, state) {
 
     private val boundSets = LinkedHashSet<String>()
+    private val boundTags = LinkedHashSet<String>()
+
+    /** Recipes mode (false) binds sets one by one. Tags mode binds recipe tags, and the
+     *  Handler then runs every set on its parent network that carries one of them, sets
+     *  added later included. Each mode keeps its own list, only the active one counts. */
+    var tagMode: Boolean = false
+        private set
 
     /** Every input of every bound set routes to Storage Cards on this channel. */
     var inputChannel: DyeColor = DyeColor.BLUE
@@ -47,9 +54,39 @@ class MultiProcessingHandlerBlockEntity(
         markDirtyAndSync()
     }
 
-    override fun boundSetNames(): List<String> = boundSets.toList()
+    override fun boundSetNames(): List<String> = if (tagMode) emptyList() else boundSets.toList()
 
-    override fun handles(apiName: String): Boolean = apiName in boundSets
+    override fun boundRecipeTags(): List<String> = if (tagMode) boundTags.toList() else emptyList()
+
+    /** The bound lists of both modes, for the GUI, which shows the inactive one too. */
+    fun savedSetNames(): List<String> = boundSets.toList()
+    fun savedRecipeTags(): List<String> = boundTags.toList()
+
+    override fun handles(apiName: String, recipeTag: String): Boolean =
+        if (tagMode) recipeTag.isNotEmpty() && recipeTag in boundTags else apiName in boundSets
+
+    fun setTagMode(enabled: Boolean) {
+        if (tagMode == enabled) return
+        tagMode = enabled
+        markDirtyAndSync()
+        syncRegistry()
+    }
+
+    /** True when the tag was not bound before. The caller checks the cap and the claim
+     *  rule first, as for [bindSet]. */
+    fun bindTag(tag: String): Boolean {
+        if (tag.isEmpty() || !boundTags.add(tag)) return false
+        markDirtyAndSync()
+        syncRegistry()
+        return true
+    }
+
+    fun unbindTag(tag: String): Boolean {
+        if (!boundTags.remove(tag)) return false
+        markDirtyAndSync()
+        syncRegistry()
+        return true
+    }
 
     override fun getInputChannel(key: damien.nodeworks.script.BufferKey.Key): DyeColor = inputChannel
 
@@ -88,6 +125,9 @@ class MultiProcessingHandlerBlockEntity(
         output.putBoolean("parallel", parallel)
         output.putInt("boundCount", boundSets.size)
         for ((index, name) in boundSets.withIndex()) output.putString("bound$index", name)
+        output.putBoolean("tagMode", tagMode)
+        output.putInt("tagCount", boundTags.size)
+        for ((index, tag) in boundTags.withIndex()) output.putString("tag$index", tag)
     }
 
     override fun loadAdditional(input: ValueInput) {
@@ -102,6 +142,13 @@ class MultiProcessingHandlerBlockEntity(
         for (index in 0 until count) {
             val name = input.getStringOr("bound$index", "")
             if (name.isNotEmpty()) boundSets.add(name)
+        }
+        tagMode = input.getBooleanOr("tagMode", false)
+        boundTags.clear()
+        val tagCount = input.getIntOr("tagCount", 0).coerceIn(0, MAX_SAVED_SETS)
+        for (index in 0 until tagCount) {
+            val tag = damien.nodeworks.card.RecipeTags.normalize(input.getStringOr("tag$index", ""))
+            if (tag.isNotEmpty()) boundTags.add(tag)
         }
     }
 

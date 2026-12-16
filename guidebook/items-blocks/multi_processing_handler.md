@@ -56,6 +56,22 @@ A ticked recipe that is later removed from Processing Storage stays in the
 list marked as missing, so you can untick it. It comes back to life if the
 Set returns.
 
+## Tags mode
+
+The button next to the search box switches the Handler between **Recipes**
+and **Tags**. In Tags mode the list shows the
+[recipe tags](./recipe_sets.md#recipe-tags) on the parent network instead of
+the recipes, each with how many Processing Sets carry it. Tick a tag and the
+Handler takes every Set with that tag, including Sets you tag and add later,
+with no trip back to the GUI.
+
+- A Handler in Tags mode can own up to 4 tags, a limit the server config sets.
+- Only one Handler per network can own a tag. A tag another Handler owns is greyed out.
+- A Set ticked on a Handler in Recipes mode, or claimed by a script, stays
+  with that owner even when it carries a tag another Handler has.
+- Each mode keeps its own list, so switching back and forth loses nothing.
+  Only the shown mode is active.
+
 ## Channels
 
 One input channel and one output channel, shared by every recipe.

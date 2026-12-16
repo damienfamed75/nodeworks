@@ -1,6 +1,7 @@
 package damien.nodeworks.screen
 
 import damien.nodeworks.block.entity.MultiProcessingHandlerBlockEntity
+import damien.nodeworks.card.RecipeTags
 import damien.nodeworks.network.MultiProcessingHandlerStateSyncPayload
 import damien.nodeworks.script.ServerPolicy
 import net.minecraft.server.level.ServerLevel
@@ -22,42 +23,104 @@ object MultiProcessingHandlerServerLogic {
             self.unbindSet(apiName)
             return
         }
-        if (self.handles(apiName)) return
-        if (self.boundSetNames().size >= ServerPolicy.current.multiHandlerMaxSets) return
+        if (apiName in self.savedSetNames()) return
+        if (self.savedSetNames().size >= ServerPolicy.current.multiHandlerMaxSets) return
         val snapshot = ProcessingHandlerServerLogic.parentSnapshot(level, self)
-        val onNetwork = snapshot.processingApis.any { storage -> storage.apis.any { it.name == apiName } }
-        if (!onNetwork) return
-        if (ProcessingHandlerServerLogic.claimedBy(level, self, apiName, snapshot) != null) return
+        val api = snapshot.findProcessingApiByName(apiName)?.api ?: return
+        if (ProcessingHandlerServerLogic.claimedBy(level, self, apiName, snapshot, api.recipeTag) != null) return
         self.bindSet(apiName)
+    }
+
+    /** Bind or unbind one recipe tag, under the same rules as [toggle]: the tag must be
+     *  on a set on the parent network, owned by no other Handler there, and fit the cap. */
+    fun toggleTag(level: ServerLevel, self: MultiProcessingHandlerBlockEntity, rawTag: String, selected: Boolean) {
+        val tag = RecipeTags.normalize(rawTag)
+        if (tag.isEmpty()) return
+        if (!selected) {
+            self.unbindTag(tag)
+            return
+        }
+        if (tag in self.savedRecipeTags()) return
+        if (self.savedRecipeTags().size >= ServerPolicy.current.multiHandlerMaxTags) return
+        val snapshot = ProcessingHandlerServerLogic.parentSnapshot(level, self)
+        val onNetwork = snapshot.processingApis.any { storage -> storage.apis.any { it.recipeTag == tag } }
+        if (!onNetwork) return
+        if (ProcessingHandlerServerLogic.tagClaimedBy(self, tag, snapshot) != null) return
+        self.bindTag(tag)
+    }
+
+    /** Switch between Recipes and Tags mode. Whatever another Handler or a script took
+     *  while the mode was off, a tag or a set, is dropped from the list coming back, so
+     *  two owners never share one. */
+    fun setTagMode(level: ServerLevel, self: MultiProcessingHandlerBlockEntity, enabled: Boolean) {
+        if (self.tagMode == enabled) return
+        val snapshot = ProcessingHandlerServerLogic.parentSnapshot(level, self)
+        if (enabled) {
+            for (tag in self.savedRecipeTags()) {
+                if (ProcessingHandlerServerLogic.tagClaimedBy(self, tag, snapshot) != null) self.unbindTag(tag)
+            }
+        } else {
+            for (name in self.savedSetNames()) {
+                // A set that left the network keeps its place, as it does in Recipes mode.
+                val api = snapshot.findProcessingApiByName(name)?.api ?: continue
+                if (ProcessingHandlerServerLogic.claimedBy(level, self, name, snapshot, api.recipeTag) != null) self.unbindSet(name)
+            }
+        }
+        self.setTagMode(enabled)
     }
 
     fun buildOpenData(level: ServerLevel, entity: MultiProcessingHandlerBlockEntity): MultiProcessingHandlerOpenData {
         val snapshot = ProcessingHandlerServerLogic.parentSnapshot(level, entity)
-        val onNetwork = snapshot.processingApis.asSequence()
+        val allApis = snapshot.processingApis.asSequence()
             .flatMap { it.apis.asSequence() }
             .distinctBy { it.name }
+            .toList()
+        val onNetwork = allApis.asSequence()
             .take(MultiProcessingHandlerOpenData.MAX_SETS_ON_WIRE)
             .map { api ->
                 MultiProcessingHandlerOpenData.SetEntry(
                     ProcessingHandlerOpenData.AvailableSet(api.name, api.inputs, api.outputs),
-                    ProcessingHandlerServerLogic.claimedBy(level, entity, api.name, snapshot) ?: "",
+                    ProcessingHandlerServerLogic.claimedBy(level, entity, api.name, snapshot, api.recipeTag) ?: "",
                 )
             }
             .toList()
+        // Every tag on the network with its sets. A bound tag no set carries any more
+        // still shows, with no sets, so the player can see it and uncheck it.
+        val byTag = allApis.filter { it.recipeTag.isNotEmpty() }.groupBy { it.recipeTag }
+        val tagNames = (byTag.keys + entity.savedRecipeTags()).distinct().sorted()
+            .take(MultiProcessingHandlerOpenData.MAX_TAGS_ON_WIRE)
+        val tags = tagNames.map { tag ->
+            val sets = byTag[tag].orEmpty()
+            MultiProcessingHandlerOpenData.TagEntry(
+                tag = tag,
+                setCount = sets.size,
+                icons = sets.asSequence()
+                    .mapNotNull { api -> api.outputs.firstOrNull { !it.optional }?.stack }
+                    .distinctBy { net.minecraft.core.registries.BuiltInRegistries.ITEM.getKey(it.item) }
+                    .take(MultiProcessingHandlerOpenData.MAX_TAG_ICONS)
+                    .map { it.copyWithCount(1) }
+                    .toList(),
+                claimedBy = ProcessingHandlerServerLogic.tagClaimedBy(entity, tag, snapshot) ?: "",
+            )
+        }
         // A bound set that left the network still shows, with no recipe, so the player
         // can see it is missing and uncheck it. It comes back to life when the set does.
         val present = onNetwork.mapTo(HashSet()) { it.set.name }
-        val missing = entity.boundSetNames().filter { it !in present }.map { name ->
+        val missing = entity.savedSetNames().filter { it !in present }.map { name ->
             MultiProcessingHandlerOpenData.SetEntry(ProcessingHandlerOpenData.AvailableSet(name, emptyList(), emptyList()), "")
         }
         val sets = onNetwork + missing
         return MultiProcessingHandlerOpenData(
             pos = entity.blockPos,
             maxSets = ServerPolicy.current.multiHandlerMaxSets,
-            bound = entity.boundSetNames(),
+            bound = entity.savedSetNames(),
             inputChannelId = entity.inputChannel.id,
             outputChannelId = entity.outputChannel.id,
             sets = sets,
+            tagMode = entity.tagMode,
+            maxTags = ServerPolicy.current.multiHandlerMaxTags,
+            boundTags = entity.savedRecipeTags(),
+            tags = tags,
         )
     }
 

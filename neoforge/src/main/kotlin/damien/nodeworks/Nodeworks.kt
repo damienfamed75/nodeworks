@@ -704,6 +704,17 @@ class Nodeworks(modBus: IEventBus, container: ModContainer) {
             }
         }
 
+        registrar.playToServer(SetProcessingSetRecipeTagPayload.TYPE, SetProcessingSetRecipeTagPayload.CODEC) { payload, context ->
+            context.enqueueWork {
+                val player = context.player()
+                val menu = player.containerMenu
+                if (menu is damien.nodeworks.screen.ProcessingSetScreenHandler && menu.containerId == payload.containerId) {
+                    menu.recipeTag = damien.nodeworks.card.RecipeTags.normalize(payload.recipeTag)
+                    menu.markDirty()
+                }
+            }
+        }
+
         registrar.playToServer(SetStorageCardFilterRulesPayload.TYPE, SetStorageCardFilterRulesPayload.CODEC) { payload, context ->
             context.enqueueWork {
                 val player = context.player()
@@ -827,6 +838,30 @@ class Nodeworks(modBus: IEventBus, container: ModContainer) {
                 val entity = level.getBlockEntity(payload.pos) as? damien.nodeworks.block.entity.MultiProcessingHandlerBlockEntity ?: return@enqueueWork
                 val color = runCatching { net.minecraft.world.item.DyeColor.byId(payload.channelId) }.getOrNull() ?: return@enqueueWork
                 if (payload.output) entity.setOutputChannel(color) else entity.setInputChannel(color)
+            }
+        }
+        registrar.playToServer(
+            damien.nodeworks.network.MultiProcessingHandlerToggleTagPayload.TYPE,
+            damien.nodeworks.network.MultiProcessingHandlerToggleTagPayload.CODEC,
+        ) { payload, context ->
+            context.enqueueWork {
+                val player = context.player()
+                val level = player.level() as? ServerLevel ?: return@enqueueWork
+                if (!player.blockPosition().closerThan(payload.pos, 8.0)) return@enqueueWork
+                val entity = level.getBlockEntity(payload.pos) as? damien.nodeworks.block.entity.MultiProcessingHandlerBlockEntity ?: return@enqueueWork
+                damien.nodeworks.screen.MultiProcessingHandlerServerLogic.toggleTag(level, entity, payload.recipeTag, payload.selected)
+            }
+        }
+        registrar.playToServer(
+            damien.nodeworks.network.MultiProcessingHandlerSetModePayload.TYPE,
+            damien.nodeworks.network.MultiProcessingHandlerSetModePayload.CODEC,
+        ) { payload, context ->
+            context.enqueueWork {
+                val player = context.player()
+                val level = player.level() as? ServerLevel ?: return@enqueueWork
+                if (!player.blockPosition().closerThan(payload.pos, 8.0)) return@enqueueWork
+                val entity = level.getBlockEntity(payload.pos) as? damien.nodeworks.block.entity.MultiProcessingHandlerBlockEntity ?: return@enqueueWork
+                damien.nodeworks.screen.MultiProcessingHandlerServerLogic.setTagMode(level, entity, payload.tagMode)
             }
         }
         registrar.playToServer(

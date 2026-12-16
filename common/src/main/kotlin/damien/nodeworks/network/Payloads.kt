@@ -484,6 +484,20 @@ data class SetProcessingApiNamePayload(val containerId: Int, val name: String) :
     override fun type() = TYPE
 }
 
+/** C2S: set the Processing Set's recipe tag, empty for none. The server normalizes it. */
+data class SetProcessingSetRecipeTagPayload(val containerId: Int, val recipeTag: String) : CustomPacketPayload {
+    companion object {
+        val TYPE: CustomPacketPayload.Type<SetProcessingSetRecipeTagPayload> = CustomPacketPayload.Type(Identifier.fromNamespaceAndPath("nodeworks", "set_processing_set_recipe_tag"))
+        /** Room for untrimmed typing, the server cuts it to [damien.nodeworks.card.RecipeTags.MAX_LENGTH]. */
+        private const val MAX_WIRE = 64
+        val CODEC: StreamCodec<FriendlyByteBuf, SetProcessingSetRecipeTagPayload> = CustomPacketPayload.codec(
+            { p, buf -> buf.writeVarInt(p.containerId); buf.writeUtf(p.recipeTag.take(MAX_WIRE), MAX_WIRE) },
+            { buf -> SetProcessingSetRecipeTagPayload(buf.readVarInt(), buf.readUtf(MAX_WIRE)) }
+        )
+    }
+    override fun type() = TYPE
+}
+
 /** C2S: Set the tag a Processing Set input slot accepts, empty to clear. Sent by the JEI
  *  recipe transfer after the slot's item, so the item is in place when the server checks
  *  that it is a member. */
@@ -1281,6 +1295,35 @@ data class MultiProcessingHandlerSetParallelPayload(val pos: BlockPos, val enabl
         val CODEC: StreamCodec<FriendlyByteBuf, MultiProcessingHandlerSetParallelPayload> = CustomPacketPayload.codec(
             { p, buf -> buf.writeBlockPos(p.pos); buf.writeBoolean(p.enabled) },
             { buf -> MultiProcessingHandlerSetParallelPayload(buf.readBlockPos(), buf.readBoolean()) }
+        )
+    }
+    override fun type() = TYPE
+}
+
+/** C2S: bind or unbind one recipe tag on a Multi-Processing Handler in Tags mode. */
+data class MultiProcessingHandlerToggleTagPayload(val pos: BlockPos, val recipeTag: String, val selected: Boolean) : CustomPacketPayload {
+    companion object {
+        val TYPE: CustomPacketPayload.Type<MultiProcessingHandlerToggleTagPayload> = CustomPacketPayload.Type(
+            Identifier.fromNamespaceAndPath("nodeworks", "mphandler_toggle_tag")
+        )
+        private const val MAX_WIRE = 64
+        val CODEC: StreamCodec<FriendlyByteBuf, MultiProcessingHandlerToggleTagPayload> = CustomPacketPayload.codec(
+            { p, buf -> buf.writeBlockPos(p.pos); buf.writeUtf(p.recipeTag.take(MAX_WIRE), MAX_WIRE); buf.writeBoolean(p.selected) },
+            { buf -> MultiProcessingHandlerToggleTagPayload(buf.readBlockPos(), buf.readUtf(MAX_WIRE), buf.readBoolean()) }
+        )
+    }
+    override fun type() = TYPE
+}
+
+/** C2S: switch a Multi-Processing Handler between Recipes and Tags mode. */
+data class MultiProcessingHandlerSetModePayload(val pos: BlockPos, val tagMode: Boolean) : CustomPacketPayload {
+    companion object {
+        val TYPE: CustomPacketPayload.Type<MultiProcessingHandlerSetModePayload> = CustomPacketPayload.Type(
+            Identifier.fromNamespaceAndPath("nodeworks", "mphandler_set_mode")
+        )
+        val CODEC: StreamCodec<FriendlyByteBuf, MultiProcessingHandlerSetModePayload> = CustomPacketPayload.codec(
+            { p, buf -> buf.writeBlockPos(p.pos); buf.writeBoolean(p.tagMode) },
+            { buf -> MultiProcessingHandlerSetModePayload(buf.readBlockPos(), buf.readBoolean()) }
         )
     }
     override fun type() = TYPE

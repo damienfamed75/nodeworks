@@ -4,6 +4,8 @@ import damien.nodeworks.platform.PlatformServices
 import damien.nodeworks.network.ProcessingSetGhostClickPayload
 import damien.nodeworks.network.SetProcessingApiDataPayload
 import damien.nodeworks.network.SetProcessingApiSlotPayload
+import damien.nodeworks.network.SetProcessingSetRecipeTagPayload
+import damien.nodeworks.card.RecipeTags
 import damien.nodeworks.compat.blit
 import damien.nodeworks.compat.buttonNum
 import damien.nodeworks.compat.drawString
@@ -48,9 +50,15 @@ class ProcessingSetScreen(
         private const val GHOST_OVERLAY = 0x40FFFFFF.toInt()
 
         private const val FRAME_W = 180
-        private const val BG_H = 120  // upper panel height (matches exported PNG)
+        /** The exported PNG's height. The panel is drawn [TAG_ROW_EXTRA] taller by
+         *  repeating one plain row of the control box, which makes room for the tag row. */
+        private const val PNG_H = 120
+        private const val TAG_ROW_EXTRA = 18
+        /** A row inside the control box with nothing on it but its fill. */
+        private const val PNG_STRETCH_ROW = 90
+        private const val BG_H = PNG_H + TAG_ROW_EXTRA
 
-        private const val INV_PANEL_Y = 122
+        private const val INV_PANEL_Y = BG_H + 2
         private const val INV_PANEL_H = 96
         private const val INV_LABEL_Y = INV_PANEL_Y + 4
         private const val INV_GRID_Y = INV_PANEL_Y + 14
@@ -94,6 +102,20 @@ class ProcessingSetScreen(
         private const val PARALLEL_GROUP_CENTER_X = CONTROLS_START_X + TIMEOUT_GROUP_W + GROUP_GAP + TOGGLE_W / 2
         private const val TOGGLE_X = CONTROLS_START_X + TIMEOUT_GROUP_W + GROUP_GAP
 
+        /** The recipe tag row: label, text field, then [+] and, with no linked network, [?]. */
+        private const val TAG_ROW_Y = PANEL_CONTROL_Y + 18
+        private const val TAG_LABEL_X = 18
+        private const val TAG_BTN_SIZE = 14
+        private const val TAG_BTN_GAP = 2
+        private const val TAG_ROW_RIGHT = FRAME_W - 18
+        private const val SUGGEST_ROW_H = 11
+        private const val SUGGEST_VISIBLE = 6
+        private const val SUGGEST_BG = 0xF0101010.toInt()
+        private const val SUGGEST_BORDER = 0xFF555555.toInt()
+        private const val SUGGEST_SELECTED = 0xFF3A3A3A.toInt()
+        private const val SUGGEST_HEADER = 0xFF888888.toInt()
+        private const val TAG_HINT = 0xFF666666.toInt()
+
         private const val TAG_CYCLE_PERIOD_MS = 1200L
         private const val OPTIONAL_BADGE = 0xFF55FFFF.toInt()
         private const val CLEAR_BTN_SIZE = 14
@@ -132,6 +154,17 @@ class ProcessingSetScreen(
         else ProcessingSetScreenHandler.INPUT_SLOTS + menu.outputWindow.backingIndex(windowSlot - VISIBLE_INPUTS)
 
     private var timeoutBox: EditBox? = null
+    private var tagBox: EditBox? = null
+
+    /** What the autocomplete may offer, from the player's linked Portable Terminal. */
+    private val tagSuggestions: RecipeTagSuggestions = menu.openTagSuggestions
+    /** The dropdown's rows for the current text, rebuilt as the player types. */
+    private var suggestionRows: List<String> = emptyList()
+    private var suggestionScroll = 0
+    /** The highlighted row for the arrow keys, -1 for none. */
+    private var suggestionSelected = -1
+    /** Closed by Escape, a pick or [+], reopened by typing. */
+    private var suggestionsDismissed = false
 
     private var draggingBar = false
 
@@ -168,6 +201,79 @@ class ProcessingSetScreen(
             }
             addRenderableWidget(it)
         }
+
+        val tagBoxX = TAG_LABEL_X + font.width("Tag") + 4
+        tagBox = EditBox(
+            font,
+            leftPos + tagBoxX, topPos + TAG_ROW_Y + 1,
+            tagFieldRight() - tagBoxX, TAG_BTN_SIZE - 2, Component.literal("Tag"),
+        ).also {
+            it.setMaxLength(RecipeTags.MAX_LENGTH)
+            it.setValue(menu.recipeTag)
+            it.setHint(Component.literal("none").withStyle(net.minecraft.ChatFormatting.DARK_GRAY))
+            it.setResponder { value ->
+                // Only what a tag can hold gets typed, the rest is dropped as it arrives.
+                val clean = value.filter { c -> c in 'a'..'z' || c in 'A'..'Z' || c in '0'..'9' || c == '_' || c == '-' || c == ' ' }
+                if (clean != value) {
+                    it.setValue(clean)
+                    return@setResponder
+                }
+                suggestionsDismissed = false
+                refreshSuggestions(value)
+                sendRecipeTag(value)
+            }
+            addRenderableWidget(it)
+        }
+        refreshSuggestions(menu.recipeTag)
+    }
+
+    /** Right edge of the tag field: [+] always follows it, [?] too with no linked network. */
+    private fun tagFieldRight(): Int {
+        val buttons = if (tagSuggestions.found) 1 else 2
+        return TAG_ROW_RIGHT - buttons * TAG_BTN_SIZE - buttons * TAG_BTN_GAP
+    }
+
+    private fun plusButtonX(): Int = tagFieldRight() + TAG_BTN_GAP
+    private fun helpButtonX(): Int = plusButtonX() + TAG_BTN_SIZE + TAG_BTN_GAP
+
+    private fun sendRecipeTag(raw: String) {
+        val tag = RecipeTags.normalize(raw)
+        if (tag == menu.recipeTag) return
+        menu.recipeTag = tag
+        PlatformServices.clientNetworking.sendToServer(SetProcessingSetRecipeTagPayload(menu.containerId, tag))
+    }
+
+    private fun refreshSuggestions(typed: String) {
+        suggestionRows = RecipeTags.suggest(tagSuggestions.tags, typed)
+        suggestionScroll = 0
+        suggestionSelected = -1
+    }
+
+    private fun suggestionsOpen(): Boolean =
+        tagBox?.isFocused == true && !suggestionsDismissed && suggestionRows.isNotEmpty()
+
+    /** The dropdown under the tag field: a header line naming the network, then rows. */
+    private fun suggestionBounds(): IntArray {
+        val box = tagBox ?: return intArrayOf(0, 0, 0, 0)
+        val rows = minOf(SUGGEST_VISIBLE, suggestionRows.size)
+        return intArrayOf(box.x - 1, box.y + box.height + 1, box.width + 2, (rows + 1) * SUGGEST_ROW_H + 2)
+    }
+
+    /** Puts [tag] in the field as typed text and closes the dropdown. */
+    private fun acceptTag(tag: String) {
+        val box = tagBox ?: return
+        box.setValue(RecipeTags.normalize(tag))
+        box.moveCursorToEnd(false)
+        suggestionsDismissed = true
+    }
+
+    private fun unfocusTagBox() {
+        val box = tagBox ?: return
+        if (!box.isFocused) return
+        if (focused === box) setFocused(null) else box.isFocused = false
+        // What stays in the field is the tag, written the way it is saved.
+        val normalized = RecipeTags.normalize(box.value)
+        if (normalized != box.value) box.setValue(normalized)
     }
 
     /** A shift-click from the inventory lands in the first empty backing cell, which may
@@ -204,8 +310,16 @@ class ProcessingSetScreen(
         val x = leftPos
         val y = topPos
 
-        // Upper panel, single blit of the pre-composited static background.
-        graphics.blit(BG_TEXTURE, x, y, 0f, 0f, FRAME_W, BG_H, FRAME_W, BG_H)
+        // Upper panel, the pre-composited background with one plain row of the control
+        // box repeated to make room for the tag row.
+        graphics.blit(BG_TEXTURE, x, y, 0f, 0f, FRAME_W, PNG_STRETCH_ROW, FRAME_W, PNG_H)
+        for (i in 0 until TAG_ROW_EXTRA) {
+            graphics.blit(BG_TEXTURE, x, y + PNG_STRETCH_ROW + i, 0f, PNG_STRETCH_ROW.toFloat(), FRAME_W, 1, FRAME_W, PNG_H)
+        }
+        graphics.blit(
+            BG_TEXTURE, x, y + PNG_STRETCH_ROW + TAG_ROW_EXTRA, 0f, PNG_STRETCH_ROW.toFloat(),
+            FRAME_W, PNG_H - PNG_STRETCH_ROW, FRAME_W, PNG_H,
+        )
 
         // Slot frames drawn at runtime over the black placeholder regions in the PNG.
         for (row in 0 until ProcessingSetScreenHandler.VISIBLE_ROWS) {
@@ -336,10 +450,90 @@ class ProcessingSetScreen(
         val toggleSlice = if (!menu.serial) NineSlice.TOGGLE_ACTIVE else NineSlice.TOGGLE_INACTIVE
         toggleSlice.draw(graphics, x + TOGGLE_X, y + PANEL_CONTROL_Y - 1, TOGGLE_W, TOGGLE_H)
 
+        drawTagRow(graphics, mouseX, mouseY)
+
         // Player inventory, separate panel.
         NineSlice.WINDOW_FRAME.draw(graphics, x, y + INV_PANEL_Y, FRAME_W, INV_PANEL_H)
         graphics.drawString(font, "Inventory", x + INV_X, y + INV_LABEL_Y, LABEL_COLOR)
         NineSlice.drawPlayerInventory(graphics, x + INV_X, y + INV_GRID_Y, HOTBAR_GAP)
+    }
+
+    private fun drawTagRow(graphics: GuiGraphicsExtractor, mouseX: Int, mouseY: Int) {
+        val y = topPos + TAG_ROW_Y
+        graphics.drawString(font, "Tag", leftPos + TAG_LABEL_X, y + (TAG_BTN_SIZE - font.lineHeight) / 2 + 1, LABEL_COLOR)
+        tagBox?.let { box ->
+            val overBox = mouseX in box.x until box.x + box.width && mouseY in box.y until box.y + box.height
+            if (overBox && !suggestionsOpen()) queueTooltip(
+                mouseX, mouseY,
+                "Recipe tag",
+                "A Multi-Processing Handler in Tags mode",
+                "handles every set with one of its tags.",
+                "Right-click to clear.",
+            )
+        }
+
+        val plusX = leftPos + plusButtonX()
+        val plusHover = mouseX in plusX until plusX + TAG_BTN_SIZE && mouseY in y until y + TAG_BTN_SIZE
+        (if (plusHover) NineSlice.BUTTON_HOVER else NineSlice.BUTTON).draw(graphics, plusX, y, TAG_BTN_SIZE, TAG_BTN_SIZE)
+        graphics.drawString(font, "+", plusX + (TAG_BTN_SIZE - font.width("+")) / 2, y + (TAG_BTN_SIZE - font.lineHeight) / 2 + 1, WHITE)
+        if (plusHover) queueTooltip(mouseX, mouseY, "Use the typed text as a new tag")
+
+        if (!tagSuggestions.found) {
+            val helpX = leftPos + helpButtonX()
+            val helpHover = mouseX in helpX until helpX + TAG_BTN_SIZE && mouseY in y until y + TAG_BTN_SIZE
+            (if (helpHover) NineSlice.BUTTON_HOVER else NineSlice.BUTTON).draw(graphics, helpX, y, TAG_BTN_SIZE, TAG_BTN_SIZE)
+            Icons.QUESTION_9.drawTopLeft(graphics, helpX + (TAG_BTN_SIZE - 9) / 2, y + (TAG_BTN_SIZE - 9) / 2, 9, 9)
+            if (helpHover) queueTooltip(
+                mouseX, mouseY,
+                "No network for tag suggestions",
+                "Carry a Portable Inventory Terminal linked",
+                "to a network in range, and this field",
+                "suggests the tags already used there.",
+            )
+        }
+    }
+
+    /** Drawn after the slots and items so the list covers the inventory beneath it. */
+    private fun drawSuggestions(graphics: GuiGraphicsExtractor, mouseX: Int, mouseY: Int) {
+        if (!suggestionsOpen()) return
+        val (sx, sy, sw, sh) = suggestionBounds().toList()
+        graphics.fill(sx, sy, sx + sw, sy + sh, SUGGEST_BORDER)
+        graphics.fill(sx + 1, sy + 1, sx + sw - 1, sy + sh - 1, SUGGEST_BG)
+        val header = if (tagSuggestions.networkName.isNotEmpty()) "Tags on ${tagSuggestions.networkName}" else "Tags on linked network"
+        graphics.drawString(font, font.plainSubstrByWidth(header, sw - 6), sx + 3, sy + 2, SUGGEST_HEADER)
+        val rows = minOf(SUGGEST_VISIBLE, suggestionRows.size)
+        for (i in 0 until rows) {
+            val idx = suggestionScroll + i
+            if (idx >= suggestionRows.size) break
+            val rowY = sy + 1 + (i + 1) * SUGGEST_ROW_H
+            val hover = mouseX in sx until sx + sw && mouseY in rowY until rowY + SUGGEST_ROW_H
+            if (hover || idx == suggestionSelected) graphics.fill(sx + 1, rowY, sx + sw - 1, rowY + SUGGEST_ROW_H, SUGGEST_SELECTED)
+            graphics.drawString(font, suggestionRows[idx], sx + 3, rowY + 2, WHITE)
+        }
+        if (suggestionRows.size > SUGGEST_VISIBLE) {
+            val more = "${suggestionScroll + 1}-${suggestionScroll + rows}/${suggestionRows.size}"
+            graphics.drawString(font, more, sx + sw - 3 - font.width(more), sy + 2, TAG_HINT)
+        }
+    }
+
+    /** The suggestion row under the mouse, or -1. */
+    private fun suggestionAt(mx: Int, my: Int): Int {
+        if (!suggestionsOpen()) return -1
+        val (sx, sy, sw, _) = suggestionBounds().toList()
+        if (mx !in sx until sx + sw) return -1
+        val row = (my - (sy + 1)) / SUGGEST_ROW_H - 1
+        if (my < sy + 1 + SUGGEST_ROW_H || row !in 0 until minOf(SUGGEST_VISIBLE, suggestionRows.size)) return -1
+        val idx = suggestionScroll + row
+        return if (idx < suggestionRows.size) idx else -1
+    }
+
+    private fun moveSuggestionSelection(delta: Int) {
+        if (suggestionRows.isEmpty()) return
+        val next = if (suggestionSelected < 0) (if (delta > 0) 0 else suggestionRows.size - 1)
+            else (suggestionSelected + delta).mod(suggestionRows.size)
+        suggestionSelected = next
+        if (next < suggestionScroll) suggestionScroll = next
+        if (next >= suggestionScroll + SUGGEST_VISIBLE) suggestionScroll = next - SUGGEST_VISIBLE + 1
     }
 
     /** The bar with its thumb at [offset], and a chevron at an end when a filled cell lies
@@ -422,6 +616,7 @@ class ProcessingSetScreen(
                 if (menu.outputOptional[backing]) graphics.text(font, "?", leftPos + slot.x + 1, topPos + slot.y + 1, OPTIONAL_BADGE, true)
             }
         }
+        drawSuggestions(graphics, mouseX, mouseY)
         if (pendingTooltipLines.isNotEmpty()) {
             graphics.renderComponentTooltip(font, pendingTooltipLines, pendingTooltipX, pendingTooltipY)
         }
@@ -475,10 +670,44 @@ class ProcessingSetScreen(
         val mx = mouseX.toInt()
         val my = mouseY.toInt()
 
+        // The open dropdown sits over the inventory and takes clicks before anything under it.
+        val picked = suggestionAt(mx, my)
+        if (picked >= 0) {
+            acceptTag(suggestionRows[picked])
+            return true
+        }
+        if (suggestionsOpen()) {
+            val (sx, sy, sw, sh) = suggestionBounds().toList()
+            if (mx in sx until sx + sw && my in sy until sy + sh) return true
+        }
+
         // Defocus the timeout field on any click outside it so inventory shortcuts work again.
         timeoutBox?.let { box ->
             val inBox = mx >= box.x && mx < box.x + box.width && my >= box.y && my < box.y + box.height
             if (!inBox && box.isFocused) box.isFocused = false
+        }
+
+        val tagY = topPos + TAG_ROW_Y
+        val tagPlusX = leftPos + plusButtonX()
+        if (mx in tagPlusX until tagPlusX + TAG_BTN_SIZE && my in tagY until tagY + TAG_BTN_SIZE) {
+            tagBox?.let { box ->
+                sendRecipeTag(box.value)
+                suggestionsDismissed = true
+                unfocusTagBox()
+            }
+            return true
+        }
+        if (!tagSuggestions.found) {
+            val helpX = leftPos + helpButtonX()
+            if (mx in helpX until helpX + TAG_BTN_SIZE && my in tagY until tagY + TAG_BTN_SIZE) return true
+        }
+        tagBox?.let { box ->
+            val inBox = mx >= box.x && mx < box.x + box.width && my >= box.y && my < box.y + box.height
+            if (inBox && button == 1) {
+                box.setValue("")
+                return true
+            }
+            if (!inBox) unfocusTagBox() else suggestionsDismissed = false
         }
 
         // Window cells, before vanilla can turn the click into a slot click.
@@ -606,6 +835,14 @@ class ProcessingSetScreen(
     override fun mouseScrolled(mouseX: Double, mouseY: Double, scrollX: Double, scrollY: Double): Boolean {
         val mx = mouseX.toInt()
         val my = mouseY.toInt()
+        if (suggestionsOpen()) {
+            val (sx, sy, sw, sh) = suggestionBounds().toList()
+            if (mx in sx until sx + sw && my in sy until sy + sh) {
+                val max = (suggestionRows.size - SUGGEST_VISIBLE).coerceAtLeast(0)
+                suggestionScroll = (suggestionScroll - scrollY.toInt().coerceIn(-1, 1)).coerceIn(0, max)
+                return true
+            }
+        }
         val cell = windowSlotAt(mx, my)
         if (cell >= 0 && menu.slots[cell].hasItem()) {
             val isInput = cell < VISIBLE_INPUTS
@@ -646,6 +883,32 @@ class ProcessingSetScreen(
         if (tBox != null && tBox.isFocused) {
             if (keyCode == 256) return super.keyPressed(event)  // ESC
             tBox.keyPressed(event)
+            return true
+        }
+        val tagField = tagBox
+        if (tagField != null && tagField.isFocused) {
+            when (keyCode) {
+                256 -> {
+                    // Escape closes the dropdown first, then the field, then the screen.
+                    if (suggestionsOpen()) suggestionsDismissed = true else unfocusTagBox()
+                    return true
+                }
+                264 -> { if (suggestionsOpen()) moveSuggestionSelection(1); return true }  // Down
+                265 -> { if (suggestionsOpen()) moveSuggestionSelection(-1); return true }  // Up
+                258 -> {  // Tab completes the highlighted row, or the first one.
+                    if (suggestionsOpen()) acceptTag(suggestionRows[suggestionSelected.coerceAtLeast(0)])
+                    return true
+                }
+                257, 335 -> {  // Enter takes the highlighted row, or keeps the typed text.
+                    if (suggestionsOpen() && suggestionSelected >= 0) acceptTag(suggestionRows[suggestionSelected])
+                    else {
+                        sendRecipeTag(tagField.value)
+                        unfocusTagBox()
+                    }
+                    return true
+                }
+            }
+            tagField.keyPressed(event)
             return true
         }
         return super.keyPressed(event)

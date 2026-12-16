@@ -60,6 +60,8 @@ class ProcessingSet(properties: Properties) : Item(properties) {
                 fuzzy = isFuzzy(stack),
                 serial = isSerial(stack),
                 metadataAny = isMetadataAny(stack),
+                recipeTag = getRecipeTag(stack),
+                tagSuggestions = damien.nodeworks.screen.RecipeTagSuggestions.forPlayer(serverPlayer),
             ),
             ProcessingSetOpenData.STREAM_CODEC,
             { syncId, inv, p -> ProcessingSetScreenHandler.createHandheld(syncId, inv, hand, stack) }
@@ -84,6 +86,9 @@ class ProcessingSet(properties: Properties) : Item(properties) {
                 tooltip.accept(Component.literal("  Optional: " + optional.joinToString { it.stack.hoverName.string })
                     .withStyle(ChatFormatting.DARK_GRAY))
             }
+        }
+        getRecipeTag(stack).takeIf { it.isNotEmpty() }?.let { recipeTag ->
+            tooltip.accept(Component.literal("  Tag: $recipeTag").withStyle(ChatFormatting.DARK_GRAY))
         }
         if (isMetadataAny(stack)) {
             tooltip.accept(Component.literal("  Metadata: Any").withStyle(ChatFormatting.DARK_GRAY))
@@ -159,6 +164,7 @@ class ProcessingSet(properties: Properties) : Item(properties) {
         private const val SERIAL_KEY = "serial"
         private const val FUZZY_KEY = "fuzzy"
         private const val METADATA_ANY_KEY = "metadataAny"
+        private const val RECIPE_TAG_KEY = "recipeTag"
         /** A set holds up to 27 inputs on a 3 wide by 9 tall grid and up to 9 outputs. Cards
          *  saved before the grid grew use positions 0 to 8 and 0 to 2 and load unchanged. */
         const val INPUT_COLS = 3
@@ -247,6 +253,14 @@ class ProcessingSet(properties: Properties) : Item(properties) {
             return customData.copyTag().getBooleanOr(METADATA_ANY_KEY, false)
         }
 
+        /** The player's tag for this set, such as `smelting`, or empty for none. A
+         *  Multi-Processing Handler in tag mode handles every set carrying one of its
+         *  tags. Not part of the recipe id: retagging a set keeps every binding it has. */
+        fun getRecipeTag(stack: ItemStack): String {
+            val customData = stack.get(DataComponents.CUSTOM_DATA) ?: return ""
+            return RecipeTags.normalize(customData.copyTag().getStringOr(RECIPE_TAG_KEY, ""))
+        }
+
         /**
          * Convert an item id into a camelCase Lua identifier:
          * `minecraft:copper_ingot` → `copperIngot`. Delegates to
@@ -290,6 +304,7 @@ class ProcessingSet(properties: Properties) : Item(properties) {
             outputPositions: IntArray? = null,
             registryAccess: net.minecraft.core.HolderLookup.Provider,
             metadataAny: Boolean = false,
+            recipeTag: String = "",
         ) {
             val ops = RegistryOps.create(NbtOps.INSTANCE, registryAccess)
             val tag = CompoundTag()
@@ -302,6 +317,7 @@ class ProcessingSet(properties: Properties) : Item(properties) {
             tag.putBoolean(SERIAL_KEY, serial)
             tag.putBoolean(FUZZY_KEY, fuzzy)
             if (metadataAny) tag.putBoolean(METADATA_ANY_KEY, true)
+            RecipeTags.normalize(recipeTag).takeIf { it.isNotEmpty() }?.let { tag.putString(RECIPE_TAG_KEY, it) }
             stack.set(DataComponents.CUSTOM_DATA, CustomData.of(tag))
         }
 
