@@ -160,11 +160,13 @@ object BlockProcessingHandler {
         var sent = 0L
         var reason: String? = null
         var full = false
+        var lostInputs = false
         if (machines.isEmpty()) {
             val outcome = sendSteps(handlerLevel, microSnapshot, cpu, handlerBE, api, slots, maxBatches, scoped = false)
             sent = outcome.sent
             reason = outcome.reason
             full = outcome.full
+            lostInputs = outcome.lost
         } else {
             val bank = MachineBank(machines) { probeMachine(handlerLevel, it.slots, maxBatches) }
             var anyRefused = false
@@ -205,11 +207,21 @@ object BlockProcessingHandler {
                 sent = outcome.sent
                 reason = outcome.reason
                 full = outcome.full
+                lostInputs = outcome.lost
             } else {
                 // Nothing sent: every machine refused or had no room, a full machine bank
                 // unless a refusal said otherwise.
                 full = !lost && (!anyRefused || allRefusalsFull)
             }
+            lostInputs = lostInputs || lost
+        }
+        if (lostInputs) {
+            // Part of a batch is stuck in a machine that wouldn't give it back. Carrying on
+            // would send more after it and strand those too, so the op fails and says so.
+            return BatchInvoke(InvokeResult.Failed(
+                "an input of '${api.name}' couldn't be pulled back out of a machine after a refused insert, " +
+                    "check the machine for a partial batch"
+            ), sent)
         }
         if (sent <= 0L) {
             return BatchInvoke(InvokeResult.Retry(reason ?: "the machine has no room for even one batch of '${api.name}'", machineFull = full), 0L)
@@ -452,6 +464,14 @@ object BlockProcessingHandler {
                     ) > 0L
                 ) loss.lost = true
                 reason = "input ${failed.key.itemId} (channel ${failed.color.name.lowercase()}) couldn't route to a free destination"
+                // The simulate said the step fits but the real insert disagreed, and all of it
+                // came back. A backend that simulates each input on its own (ME) counts room
+                // the inputs share twice, so a smaller step may still go in: halve it, and
+                // stop once a single batch is refused or anything was lost.
+                if (!loss.lost && n > 1L) {
+                    step = n / 2L
+                    continue
+                }
                 break
             }
             if (loss.lost) break

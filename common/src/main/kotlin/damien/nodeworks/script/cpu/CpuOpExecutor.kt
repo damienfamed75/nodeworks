@@ -1655,23 +1655,23 @@ class CpuOpExecutor(private val cpu: CraftingCoreBlockEntity) : CraftScheduler.O
         val remaining = chunk.nextChunk
         val inputs = effectiveInputs(op, apiMatch.api)
         val channelKeys = apiMatch.api.inputs.map { handlerBE.channelKeyFor(it) }
-        // The probe checks the kinds of copy that will really move, data and all.
-        val probeInputs = if (apiMatch.api.metadataAny)
-            pickInputKinds(inputs, inputs.map { it.count.toLong() }) ?: inputs
-        else inputs
-        // The probe is an upper bound, it checks each input on its own. The call itself
-        // sends whole batches a step at a time and stops at the first one that won't fit.
-        // When the probe sees no room the whole remainder still goes to the call: the probe
-        // reads low for a machine that takes one input only once another is in, and the
-        // call's joint simulate moves nothing on refusal, says whether the machine itself is
-        // full or the route failed, and spreads what fits over the machine bank.
-        val probed = BlockProcessingHandler.fittingBatches(apiMatch.api, handlerBE, remaining, probeInputs, channelKeys)
-        // "Metadata: Any" moves the kinds of copy in the buffer, data and all.
-        var batches = if (probed > 0L) probed else remaining
+        // The whole remainder goes to the call. It sends whole batches a step at a time,
+        // spreads them over the machine bank by what each machine really takes (inputs placed
+        // together, so a machine that takes one input only once another is in counts), and
+        // stops where nothing more fits; a refusal moves nothing. A probe here could only read
+        // low, checking each input on its own, and cap the bank below what it takes.
+        // "Metadata: Any" moves the kinds of copy in the buffer, data and all, and the buffer
+        // may not cover the whole remainder from one kind of each input: then the call gets
+        // what the machines' input cards take, and failing that one batch.
+        var batches = remaining
         var callInputs = dispatchInputs(op, apiMatch.api, inputs.map { it.count.toLong() * batches })
-        if (callInputs == null && probed <= 0L && batches > 1L) {
-            batches = 1L
-            callInputs = dispatchInputs(op, apiMatch.api, inputs.map { it.count.toLong() })
+        if (callInputs == null && apiMatch.api.metadataAny && batches > 1L) {
+            val probeInputs = pickInputKinds(inputs, inputs.map { it.count.toLong() }) ?: inputs
+            val probed = BlockProcessingHandler.fittingBatches(apiMatch.api, handlerBE, remaining, probeInputs, channelKeys)
+            for (n in listOf(probed, 1L).filter { it in 1 until batches }.distinct()) {
+                callInputs = dispatchInputs(op, apiMatch.api, inputs.map { it.count.toLong() * n })
+                if (callInputs != null) { batches = n; break }
+            }
         }
         if (callInputs == null) {
             return BlockProcessingHandler.InvokeResult.Retry("the buffer can't cover '${apiMatch.api.name}' from one kind of each input")
