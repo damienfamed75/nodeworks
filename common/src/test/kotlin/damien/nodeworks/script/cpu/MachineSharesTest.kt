@@ -1,6 +1,7 @@
 package damien.nodeworks.script.cpu
 
 import org.junit.jupiter.api.Assertions.assertArrayEquals
+import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Test
 
 class MachineSharesTest {
@@ -60,5 +61,22 @@ class MachineSharesTest {
             longArrayOf(1, 3, 5),
             MachineShares.plan(9, LongArray(3) { 64 }, IntArray(3), longArrayOf(4, 2, 0)),
         )
+    }
+
+    @Test
+    fun nothingToPlanGivesNothing() {
+        assertArrayEquals(longArrayOf(0, 0), plan(0, longArrayOf(5, 5)))
+        assertArrayEquals(longArrayOf(0, 0), plan(10, longArrayOf(0, 0)))
+    }
+
+    @Test
+    fun aHugeBankStaysFast() {
+        val n = 200_000
+        val shares = MachineShares.plan(1_000_000, LongArray(n) { 64 }, IntArray(n) { it % 3 })
+        // The top tier (priority 2) holds 66 666 machines with room for 64 each: they take
+        // 15 each and the first 10 of them one more, the lower tiers nothing.
+        assertEquals(1_000_000L, shares.sum())
+        assertEquals(16L, shares[2])
+        assertEquals(0L, shares[0])
     }
 }

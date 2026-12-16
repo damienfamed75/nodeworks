@@ -9,6 +9,8 @@ object MachineShares {
      * machines fill before any lower one gets a batch. Within one priority the batches level
      * the machines' totals (already + share) as evenly as their room allows, the first
      * machines in order taking the extras.
+     *
+     * O(n log n) for n machines: each priority tier finds its water level by binary search.
      */
     fun plan(
         batches: Long,
@@ -17,32 +19,59 @@ object MachineShares {
         already: LongArray = LongArray(caps.size),
     ): LongArray {
         val shares = LongArray(caps.size)
+        if (batches <= 0L) return shares
+        // Stable, so machines of one priority stay in their given order.
+        val order = caps.indices.filter { caps[it] > 0L }.sortedByDescending { priorities[it] }
         var left = batches
-        for (tier in priorities.distinct().sortedDescending()) {
-            if (left <= 0L) break
-            val members = caps.indices.filter { priorities[it] == tier && caps[it] > 0L }
-            // Each pass raises the lowest machines to the next level, or until one fills or
-            // the batches run out, so it ends within twice the members' count of passes.
-            while (left > 0L) {
-                val live = members.filter { caps[it] > shares[it] }
-                if (live.isEmpty()) break
-                val level = { i: Int -> already[i] + shares[i] }
-                val low = live.minOf(level)
-                val atLow = live.filter { level(it) == low }
-                val next = live.filter { level(it) > low }.minOfOrNull(level)
-                var raise = atLow.minOf { caps[it] - shares[it] }
-                if (next != null) raise = minOf(raise, next - low)
-                if (raise <= left / atLow.size) {
-                    for (i in atLow) shares[i] += raise
-                    left -= raise * atLow.size
-                } else {
-                    val per = left / atLow.size
-                    val extra = (left % atLow.size).toInt()
-                    for ((k, i) in atLow.withIndex()) shares[i] += per + if (k < extra) 1L else 0L
-                    left = 0L
-                }
-            }
+        var start = 0
+        while (start < order.size && left > 0L) {
+            var end = start
+            while (end < order.size && priorities[order[end]] == priorities[order[start]]) end++
+            left -= fillTier(order.subList(start, end), left, caps, already, shares)
+            start = end
         }
         return shares
+    }
+
+    /** Gives [tier] (in order) up to [left] batches, leveling already + share. Returns how many. */
+    private fun fillTier(tier: List<Int>, left: Long, caps: LongArray, already: LongArray, shares: LongArray): Long {
+        // What machine i gets when the tier is filled to level l.
+        fun given(i: Int, l: Long): Long = (l - already[i]).coerceIn(0L, caps[i])
+        // Total at level l, stopping once it passes [limit] so it can't overflow.
+        fun total(l: Long, limit: Long): Long {
+            var t = 0L
+            for (i in tier) {
+                t += given(i, l)
+                if (t > limit) return t
+            }
+            return t
+        }
+        var lo = tier.minOf { already[it] }
+        var hi = tier.maxOf { already[it] + caps[it] }
+        if (total(hi, left) <= left) {
+            var sum = 0L
+            for (i in tier) { shares[i] = caps[i]; sum += caps[i] }
+            return sum
+        }
+        // Highest level whose total still fits in left: total(lo) is 0, total(hi) > left.
+        while (hi - lo > 1L) {
+            val mid = lo + (hi - lo) / 2L
+            if (total(mid, left) <= left) lo = mid else hi = mid
+        }
+        var rem = left
+        for (i in tier) {
+            shares[i] = given(i, lo)
+            rem -= shares[i]
+        }
+        // The rest go one each to the first machines sitting at that level with room. There
+        // are more of them than batches left, or the next level would have fit.
+        for (i in tier) {
+            if (rem <= 0L) break
+            if (already[i] <= lo && already[i] + caps[i] > lo) {
+                shares[i]++
+                rem--
+            }
+        }
+        return left
     }
 }
