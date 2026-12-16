@@ -82,7 +82,13 @@ object MultiProcessingHandlerServerLogic {
         // Tags count only on this network's own sets, see [localApis].
         val localTagByName = HashMap<String, String>()
         for (api in localApis(snapshot)) if (api.recipeTag.isNotEmpty()) localTagByName.putIfAbsent(api.name, api.recipeTag)
-        val onNetwork = allApis.asSequence()
+        // The packet carries a capped number of sets. This Handler's own, its ticked sets
+        // and those of its tag, go first so a big network never cuts them off.
+        val saved = entity.savedSetNames().toHashSet()
+        val ownFirst = allApis.sortedBy { api ->
+            api.name !in saved && (entity.boundTag.isEmpty() || localTagByName[api.name] != entity.boundTag)
+        }
+        val onNetwork = ownFirst.asSequence()
             .take(MultiProcessingHandlerOpenData.MAX_SETS_ON_WIRE)
             .map { api ->
                 MultiProcessingHandlerOpenData.SetEntry(
