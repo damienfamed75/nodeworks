@@ -149,45 +149,49 @@ object BlockProcessingHandler {
             )
         }
 
-        // Each machine is one block the input cards face. When several machines can each
-        // take a whole batch, the batches are shared out between them, so a bank of eight
-        // furnaces cooks 40 batches five apiece instead of all 40 in the first furnace.
-        // Otherwise the cards are filled in priority order as one pool, as before.
+        // Each machine is one block the input cards face. The batches are shared out
+        // between the machines that have a card for every input, so a bank of eight
+        // furnaces cooks 40 batches five apiece instead of all 40 in the first furnace,
+        // and no batch is ever split across two blocks. Only when no block takes every
+        // input (one chest per ingredient) are the cards filled as one pool, as before.
         val machines = machineGroups(slots)
         var sent = 0L
         var reason: String? = null
         var full = false
-        if (machines.size <= 1) {
-            val outcome = sendSteps(handlerLevel, microSnapshot, cpu, handlerBE, api, slots, maxBatches, null)
+        if (machines.isEmpty()) {
+            val outcome = sendSteps(handlerLevel, microSnapshot, cpu, handlerBE, api, slots, maxBatches, scoped = false)
             sent = outcome.sent
             reason = outcome.reason
             full = outcome.full
         } else {
-            val caps = LongArray(machines.size) { i -> machineBatchCap(handlerLevel, slots, machines[i], maxBatches) }
-            val priorities = IntArray(machines.size) { i -> machinePriority(slots, machines[i]) }
-            val shares = MachineShares.plan(maxBatches, caps, priorities)
-            var allFull = true
-            for ((i, machine) in machines.withIndex()) {
-                if (shares[i] <= 0L) continue
-                val outcome = sendSteps(handlerLevel, microSnapshot, cpu, handlerBE, api, slots, shares[i], machine)
-                sent += outcome.sent
-                if (outcome.sent < shares[i]) {
-                    if (reason == null) reason = outcome.reason
-                    if (!outcome.full) allFull = false
-                } else {
-                    allFull = false
+            val probes = machines.map { probeMachine(handlerLevel, it.slots, maxBatches) }
+            val priorities = IntArray(machines.size) { probes[it].priority }
+            val taken = LongArray(machines.size)
+            // A machine that refused part of its share is out for the rest of this call,
+            // and what it refused is shared again between the others.
+            val refused = BooleanArray(machines.size)
+            var anyRefused = false
+            var allRefusalsFull = true
+            while (sent < maxBatches) {
+                val room = LongArray(machines.size) { i -> if (refused[i]) 0L else probes[i].cap - taken[i] }
+                val shares = MachineShares.plan(maxBatches - sent, room, priorities)
+                if (shares.all { it <= 0L }) break
+                for ((i, machine) in machines.withIndex()) {
+                    if (shares[i] <= 0L) continue
+                    val outcome = sendSteps(handlerLevel, microSnapshot, cpu, handlerBE, api, machine.slots, shares[i], scoped = true)
+                    sent += outcome.sent
+                    taken[i] += outcome.sent
+                    if (outcome.sent < shares[i]) {
+                        refused[i] = true
+                        anyRefused = true
+                        if (reason == null) reason = outcome.reason
+                        if (!outcome.full) allRefusalsFull = false
+                    }
                 }
             }
-            if (sent <= 0L && shares.all { it <= 0L }) {
-                // No machine looked like it had room. One step over the whole pool says why
-                // without moving anything it can't place.
-                val outcome = sendSteps(handlerLevel, microSnapshot, cpu, handlerBE, api, slots, minOf(1L, maxBatches), null)
-                sent = outcome.sent
-                reason = outcome.reason
-                full = outcome.full
-            } else {
-                full = allFull
-            }
+            // Nothing sent: every machine either refused or showed no room for a batch,
+            // which is a full machine bank unless a refusal said otherwise.
+            full = if (anyRefused) allRefusalsFull else true
         }
         if (sent <= 0L) {
             return BatchInvoke(InvokeResult.Retry(reason ?: "the machine has no room for even one batch of '${api.name}'", machineFull = full), 0L)
@@ -205,66 +209,69 @@ object BlockProcessingHandler {
         val cards: List<CardSnapshot>,
     )
 
-    /** The slots with their cards narrowed to one machine, or unchanged for none. */
-    private fun List<StepSlot>.onMachine(machine: net.minecraft.core.BlockPos?): List<StepSlot> =
-        if (machine == null) this
-        else map { slot -> StepSlot(slot.ingredient, slot.key, slot.channelKey, slot.color, slot.perBatch, slot.cards.filter { it.capability.adjacentPos == machine }) }
+    /** One machine: the block its cards face, and the recipe's slots narrowed to its cards. */
+    private class Machine(val pos: net.minecraft.core.BlockPos, val slots: List<StepSlot>)
 
     /** The machines, in card priority order, that have a card for every input, so each can
      *  run a whole batch on its own. Inputs split over blocks that no single block covers
      *  (one chest per ingredient) give none, and are then routed as one pool. */
-    private fun machineGroups(slots: List<StepSlot>): List<net.minecraft.core.BlockPos> {
+    private fun machineGroups(slots: List<StepSlot>): List<Machine> {
         if (slots.isEmpty()) return emptyList()
+        val bySlot = slots.map { slot -> slot.cards.groupBy { it.capability.adjacentPos } }
         val order = LinkedHashSet<net.minecraft.core.BlockPos>()
-        for (slot in slots) for (card in slot.cards) order += card.capability.adjacentPos
-        return order.filter { pos -> slots.all { slot -> slot.cards.any { it.capability.adjacentPos == pos } } }
+        for (cards in bySlot) order += cards.keys
+        return order.filter { pos -> bySlot.all { pos in it } }.map { pos ->
+            Machine(pos, slots.mapIndexed { i, slot ->
+                StepSlot(slot.ingredient, slot.key, slot.channelKey, slot.color, slot.perBatch, bySlot[i].getValue(pos))
+            })
+        }
     }
 
-    /** A machine's priority: the highest of its input cards', as the card search order uses. */
-    private fun machinePriority(slots: List<StepSlot>, machine: net.minecraft.core.BlockPos): Int =
-        slots.onMachine(machine).flatMap { it.cards }
-            .maxOfOrNull { (it.capability as? damien.nodeworks.card.StorageSideCapability)?.priority ?: 0 } ?: 0
+    /** [cap]: most whole batches, up to the asked number, the machine looks to have room for.
+     *  [priority]: the highest priority among its cards that take any of the inputs, so a
+     *  high-priority card on a side that refuses everything doesn't promote the machine. */
+    private class MachineProbe(val cap: Long, val priority: Int)
 
-    /** Most whole batches, up to [maxBatches], [machine] looks to have room for, each input
-     *  checked on its own. An upper bound: the step loop still checks inputs together. */
-    private fun machineBatchCap(
-        level: ServerLevel,
-        slots: List<StepSlot>,
-        machine: net.minecraft.core.BlockPos,
-        maxBatches: Long,
-    ): Long {
+    /** Each input checked on its own, so [MachineProbe.cap] is an upper bound: the step loop
+     *  still checks inputs together, and a machine that refuses its share passes it on. */
+    private fun probeMachine(level: ServerLevel, slots: List<StepSlot>, maxBatches: Long): MachineProbe {
         var best = maxBatches
-        for (slot in slots.onMachine(machine)) {
-            val need = slot.perBatch * best
+        var priority: Int? = null
+        for (slot in slots) {
+            val need = slot.perBatch * maxBatches
             var capacity = 0L
             for (card in slot.cards) {
                 if (capacity >= need) break
                 val dest = NetworkStorageHelper.getStorage(level, card) ?: continue
-                capacity += try {
+                val took = try {
                     simulateInsert(dest, slot.ingredient.stack, need - capacity)
                 } catch (_: Exception) { 0L }
+                if (took > 0L) {
+                    capacity += took
+                    val p = (card.capability as? damien.nodeworks.card.StorageSideCapability)?.priority ?: 0
+                    priority = maxOf(priority ?: p, p)
+                }
             }
             best = minOf(best, capacity / slot.perBatch)
-            if (best <= 0L) return 0L
         }
-        return best
+        return MachineProbe(best.coerceAtLeast(0L), priority ?: 0)
     }
 
     private class StepOutcome(val sent: Long, val reason: String?, val full: Boolean)
 
-    /** Send up to [maxBatches] whole batches a step at a time into [machine]'s cards, or into
-     *  every card for null, stopping at the first step that won't fit. */
+    /** Send up to [maxBatches] whole batches a step at a time into the [slots]' cards,
+     *  stopping at the first step that won't fit. [scoped] slots hold one machine's cards,
+     *  and a failed step then pulls back only from those. */
     private fun sendSteps(
         handlerLevel: ServerLevel,
         microSnapshot: NetworkSnapshot,
         cpu: CraftingCoreBlockEntity,
         handlerBE: ProcessingHandlerBlockEntity,
         api: ProcessingStorageBlockEntity.ProcessingApiInfo,
-        allSlots: List<StepSlot>,
+        slots: List<StepSlot>,
         maxBatches: Long,
-        machine: net.minecraft.core.BlockPos?,
+        scoped: Boolean,
     ): StepOutcome {
-        val slots = allSlots.onMachine(machine)
         // At most one stack of each input per step, so the joint simulate stays close to
         // what the slot-by-slot real inserts do.
         val oneStackStep = slots.minOfOrNull { (it.ingredient.stack.maxStackSize.toLong() / it.perBatch).coerceAtLeast(1L) } ?: 1L
@@ -288,7 +295,7 @@ object BlockProcessingHandler {
                 val count = slot.perBatch * n
                 if (routeInputAtomic(
                         handlerLevel, microSnapshot, cpu, handlerBE,
-                        slot.key.itemId, slot.ingredient, count, ChannelFilter.Color(slot.color), machine,
+                        slot.key.itemId, slot.ingredient, count, slot.cards,
                     )
                 ) {
                     moved += Moved(slot.key, slot.channelKey, count)
@@ -298,7 +305,10 @@ object BlockProcessingHandler {
                 }
             }
             if (failed != null) {
-                unwindRoutedInputs(handlerLevel, microSnapshot, cpu, handlerBE, moved, machine)
+                unwindRoutedInputs(
+                    handlerLevel, microSnapshot, cpu, handlerBE, moved,
+                    if (scoped) slots.flatMap { it.cards }.distinct() else null,
+                )
                 reason = "input ${failed.key.itemId} (channel ${failed.color.name.lowercase()}) couldn't route to a free destination"
                 break
             }
@@ -356,21 +366,16 @@ object BlockProcessingHandler {
          *  ingredient (legacy path, treated as plain item). */
         ingredient: damien.nodeworks.script.RecipeIngredient?,
         count: Long,
-        channel: ChannelFilter,
-        /** Only this machine's cards, or every matching card for null. */
-        machine: net.minecraft.core.BlockPos? = null,
+        /** The slot's cards: on its channel, filter accepting it, in priority order. */
+        cards: List<CardSnapshot>,
     ): Boolean {
         val id = Identifier.tryParse(itemId) ?: return false
         val item = BuiltInRegistries.ITEM.getValue(id) ?: return false
         val bufferKey = ingredient?.bufferKey() ?: damien.nodeworks.script.BufferKey.Key(itemId, "")
         val hasData = !bufferKey.isPlain
 
-        // Filter cards: channel match AND per-card filter accepts this item.
-        // Storage cards are already sorted by priority descending in the
-        // snapshot, so walking in order naturally targets filtered + high
-        // priority cards first.
-        val cards = inputCards(level, snapshot, itemId, ingredient, channel)
-            .let { all -> if (machine == null) all else all.filter { it.capability.adjacentPos == machine } }
+        // [cards] are already channel- and filter-matched and sorted by priority
+        // descending, so walking in order targets filtered + high priority cards first.
         if (cards.isEmpty()) return false
 
         // The stack as it will really move, data included, so a slot already holding
@@ -601,11 +606,10 @@ object BlockProcessingHandler {
         cpu: CraftingCoreBlockEntity,
         handlerBE: ProcessingHandlerBlockEntity,
         moved: List<Moved>,
-        /** Pull back only from this machine's cards, the ones the step went into. */
-        machine: net.minecraft.core.BlockPos? = null,
+        /** Pull back only from these cards, the ones the step went into, or from any card. */
+        onlyCards: List<CardSnapshot>? = null,
     ) {
-        val allCards = NetworkStorageHelper.getStorageCards(snapshot)
-            .let { all -> if (machine == null) all else all.filter { it.capability.adjacentPos == machine } }
+        val allCards = onlyCards ?: NetworkStorageHelper.getStorageCards(snapshot)
         for ((bufferKey, channelKey, count) in moved) {
             // Pull only from cards on the channel the forward route used. Items
             // were JUST placed there a few microseconds ago; scanning the full
