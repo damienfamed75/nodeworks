@@ -57,8 +57,9 @@ object BlockProcessingHandler {
         data class CompletedSync(val pending: CraftingHelper.PendingHandlerJob) : InvokeResult()
         /** Routing failed for a recoverable reason (no capacity, no matching
          *  cards). Executor treats this like the Lua "destination unavailable"
-         *  retry path. */
-        data class Retry(val reason: String) : InvokeResult()
+         *  retry path. [machineFull] marks a machine with no room for the inputs, which is
+         *  only a wait while another job is still running in it, see [machineBusy]. */
+        data class Retry(val reason: String, val machineFull: Boolean = false) : InvokeResult()
         /** Routing failed for a permanent reason on this op (no output cards
          *  configured at all, partial input commitment that can't be unwound).
          *  Executor fails the op. */
@@ -154,11 +155,15 @@ object BlockProcessingHandler {
         var step = oneStackStep
         var sent = 0L
         var reason: String? = null
+        // Only a machine that refused the inputs is full. A route that failed for another
+        // reason (no matching card, buffer short) keeps counting toward the retry limit.
+        var full = false
         while (sent < maxBatches) {
             val n = minOf(step, maxBatches - sent)
             if (!stepFits(handlerLevel, slots, n)) {
                 if (n > 1L) { step = 1L; continue }
                 reason = "the machine has no room for another batch of '${api.name}'"
+                full = slots.all { it.cards.isNotEmpty() }
                 break
             }
             val moved = mutableListOf<Moved>()
@@ -184,7 +189,7 @@ object BlockProcessingHandler {
             sent += n
         }
         if (sent <= 0L) {
-            return BatchInvoke(InvokeResult.Retry(reason ?: "the machine has no room for even one batch of '${api.name}'"), 0L)
+            return BatchInvoke(InvokeResult.Retry(reason ?: "the machine has no room for even one batch of '${api.name}'", machineFull = full), 0L)
         }
         val outputs = api.outputs.map { it to it.count.toLong() * sent }
         return BatchInvoke(startJob(cpu, level, api, handlerLevel, outputCards, outputs, opId), sent)
@@ -402,6 +407,22 @@ object BlockProcessingHandler {
                 ?: return@filter true
             cap.acceptsItem(itemId, componentsPatch, registries)
         }
+    }
+
+    /** True while any running job (this CPU's or another's) still pulls outputs from a
+     *  machine behind [handlerBE]'s output cards. A full machine is then busy, not stuck:
+     *  it frees its slots as that job finishes, so an op waiting for room should keep
+     *  waiting instead of using up its retries. */
+    fun machineBusy(handlerBE: ProcessingHandlerBlockEntity): Boolean {
+        val handlerLevel = handlerBE.level as? ServerLevel ?: return false
+        val snapshot = NetworkDiscovery.discoverNetwork(handlerLevel, handlerBE.blockPos.relative(handlerBE.frontFace))
+        val outputChannel = ChannelFilter.Color(handlerBE.outputChannel)
+        val machines = NetworkStorageHelper.getStorageCards(snapshot)
+            .filter { outputChannel.matches(it.channel) }
+            .mapNotNull { (it.capability as? damien.nodeworks.card.StorageSideCapability)?.adjacentPos }
+            .map { net.minecraft.core.GlobalPos.of(handlerLevel.dimension(), it) }
+            .toSet()
+        return damien.nodeworks.script.ResumeScheduler.scheduler.hasActiveJobOnMachines(machines)
     }
 
     /** Most whole batches of [api], up to [maxBatches], whose inputs the handler's input

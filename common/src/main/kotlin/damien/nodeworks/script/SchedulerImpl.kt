@@ -48,6 +48,9 @@ class SchedulerImpl(
         val targets: Set<Long> = emptySet(),
         /** Passive jobs (sweeps) never count as contention themselves. */
         val passive: Boolean = false,
+        /** Machines this job waits on, with their dimension. Unlike [targets] this is set
+         *  on resumed jobs too: it only tells a full machine apart from a busy one. */
+        val machines: Set<net.minecraft.core.GlobalPos> = emptySet(),
     )
 
     private val tasks = mutableListOf<ScheduledTask>()
@@ -137,6 +140,13 @@ class SchedulerImpl(
             if (job.targets.any(targets::contains)) return true
         }
         return false
+    }
+
+    /** True while any active (non-passive) pending job waits on one of [machines], so a
+     *  machine with no room is busy with work that will leave it, not stuck. */
+    fun hasActiveJobOnMachines(machines: Set<net.minecraft.core.GlobalPos>): Boolean {
+        if (machines.isEmpty()) return false
+        return pendingJobs.any { !it.passive && it.machines.any(machines::contains) }
     }
 
     /** Remove a pending poll registered via [addPendingJob]. Returns true if it was
