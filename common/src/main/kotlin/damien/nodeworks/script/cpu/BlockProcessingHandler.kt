@@ -15,7 +15,7 @@ import damien.nodeworks.script.NetworkStorageHelper
 import damien.nodeworks.script.ProcessingJob
 import damien.nodeworks.script.ResumeScheduler
 import net.minecraft.core.registries.BuiltInRegistries
-import net.minecraft.resources.Identifier
+import damien.nodeworks.script.BufferKey
 import net.minecraft.server.level.ServerLevel
 import net.minecraft.world.item.ItemStack
 import org.slf4j.LoggerFactory
@@ -144,7 +144,7 @@ object BlockProcessingHandler {
             val channelKey = channelKeys.getOrNull(idx) ?: key
             val color = handlerBE.getInputChannel(channelKey)
             StepSlot(
-                ingr, key, channelKey, color, ingr.count.toLong(),
+                ingr, key, color, ingr.count.toLong(),
                 inputCards(handlerLevel, microSnapshot, key.itemId, ingr, ChannelFilter.Color(color)),
             )
         }
@@ -157,64 +157,12 @@ object BlockProcessingHandler {
         // Machines in card priority order, so the ones probed first are the ones that get
         // batches first, and a large bank is only probed as far as the batches reach.
         val machines = machineGroups(slots).sortedByDescending { it.topPriority }
-        var sent = 0L
-        var reason: String? = null
-        var full = false
-        var lostInputs = false
-        if (machines.isEmpty()) {
-            val outcome = sendSteps(handlerLevel, microSnapshot, cpu, handlerBE, api, slots, maxBatches, scoped = false)
-            sent = outcome.sent
-            reason = outcome.reason
-            full = outcome.full
-            lostInputs = outcome.lost
-        } else {
-            val bank = MachineBank(machines) { probeMachine(handlerLevel, it.slots, maxBatches) }
-            var anyRefused = false
-            var allRefusalsFull = true
-            var lost = false
-            while (sent < maxBatches && !lost) {
-                val left = maxBatches - sent
-                bank.probeEnoughFor(left)
-                val shares = bank.plan(left)
-                if (shares.all { it <= 0L }) break
-                for ((i, share) in shares.withIndex()) {
-                    if (share <= 0L) continue
-                    val outcome = sendSteps(handlerLevel, microSnapshot, cpu, handlerBE, api, machines[i].slots, share, scoped = true)
-                    sent += outcome.sent
-                    bank.taken[i] += outcome.sent
-                    if (outcome.sent < share) {
-                        bank.refused[i] = true
-                        anyRefused = true
-                        if (reason == null) reason = outcome.reason
-                        if (!outcome.full) allRefusalsFull = false
-                    }
-                    if (outcome.lost) {
-                        // A rollback that couldn't pull an input back left part of a batch in
-                        // that machine. Sending the batch elsewhere would only strand more, so
-                        // the call stops with what it already sent.
-                        lost = true
-                        break
-                    }
-                }
-            }
-            if (sent <= 0L && !lost && bank.allProbed && bank.machines.indices.none { bank.probeAt(it).hasStorage }) {
-                // No card of any machine faces a block that holds items (fluid tanks): route as one
-                // pool, as before. Blocks that hold items but refuse an input are not told
-                // apart from full ones, a full machine can look locked to another item, and
-                // pooling then would split one batch across two machines. Such a setup waits,
-                // and card filters that keep each input to its own block route it as a pool.
-                val outcome = sendSteps(handlerLevel, microSnapshot, cpu, handlerBE, api, slots, maxBatches, scoped = false)
-                sent = outcome.sent
-                reason = outcome.reason
-                full = outcome.full
-                lostInputs = outcome.lost
-            } else {
-                // Nothing sent: every machine refused or had no room, a full machine bank
-                // unless a refusal said otherwise.
-                full = !lost && (!anyRefused || allRefusalsFull)
-            }
-            lostInputs = lostInputs || lost
+        val bank = MachineBank(IntArray(machines.size) { machines[it].topPriority }) { i ->
+            probeMachine(handlerLevel, machines[i].slots, maxBatches)
         }
+        val (sent, reason, full, lostInputs) = bank.dispatch(maxBatches) { i, share ->
+            sendSteps(handlerLevel, cpu, api, machines[i].slots, share)
+        } ?: sendSteps(handlerLevel, cpu, api, slots, maxBatches)
         if (lostInputs) {
             // Part of a batch is stuck in a machine that wouldn't give it back. Carrying on
             // would send more after it and strand those too, so the op fails and says so.
@@ -233,7 +181,6 @@ object BlockProcessingHandler {
     private class StepSlot(
         val ingredient: damien.nodeworks.script.RecipeIngredient,
         val key: damien.nodeworks.script.BufferKey.Key,
-        val channelKey: damien.nodeworks.script.BufferKey.Key,
         val color: net.minecraft.world.item.DyeColor,
         val perBatch: Long,
         val cards: List<CardSnapshot>,
@@ -241,7 +188,7 @@ object BlockProcessingHandler {
 
     /** One machine: the block its cards face, the recipe's slots narrowed to its cards, and
      *  the highest priority among those cards, an upper bound on its [MachineProbe.priority]. */
-    private class Machine(val pos: net.minecraft.core.BlockPos, val slots: List<StepSlot>) {
+    private class Machine(val slots: List<StepSlot>) {
         val topPriority: Int = slots.maxOf { slot ->
             slot.cards.maxOf { (it.capability as? damien.nodeworks.card.StorageSideCapability)?.priority ?: 0 }
         }
@@ -256,21 +203,11 @@ object BlockProcessingHandler {
         val order = LinkedHashSet<net.minecraft.core.BlockPos>()
         for (cards in bySlot) order += cards.keys
         return order.filter { pos -> bySlot.all { pos in it } }.map { pos ->
-            Machine(pos, slots.mapIndexed { i, slot ->
-                StepSlot(slot.ingredient, slot.key, slot.channelKey, slot.color, slot.perBatch, bySlot[i].getValue(pos))
+            Machine(slots.mapIndexed { i, slot ->
+                StepSlot(slot.ingredient, slot.key, slot.color, slot.perBatch, bySlot[i].getValue(pos))
             })
         }
     }
-
-    /**
-     * [cap]: most whole batches, up to the asked number, the machine has room for.
-     * [priority]: the highest priority among its cards that take any of the inputs, so a
-     * high-priority card on a side that refuses everything doesn't promote the machine.
-     * [hasStorage]: any of its cards faces a block that holds items. A machine whose items
-     * sit behind some faces only (a sided machine with a face switched off) is still one, and
-     * is never pooled with another, which could split a batch.
-     */
-    private class MachineProbe(val cap: Long, val priority: Int, val hasStorage: Boolean)
 
     /**
      * Each input is first checked on its own. When that can read wrong, the joint simulate,
@@ -339,90 +276,13 @@ object BlockProcessingHandler {
         return lo
     }
 
-    /**
-     * The machines of one handler call, probed lazily in priority order. A bank of a thousand
-     * furnaces asked for 40 batches probes the first 40 that have room, not all thousand,
-     * and gives the same split a full probe would.
-     */
-    private class MachineBank(val machines: List<Machine>, val probe: (Machine) -> MachineProbe) {
-        private val probes = arrayOfNulls<MachineProbe>(machines.size)
-        /** Machines probed so far, always a prefix of [machines]. */
-        private var probed = 0
-        val taken = LongArray(machines.size)
-        /** A machine that refused part of its share is out for the rest of the call. */
-        val refused = BooleanArray(machines.size)
-
-        val allProbed: Boolean get() = probed == machines.size
-
-        /** The probe of the probed machine at index [i]. */
-        fun probeAt(i: Int): MachineProbe = probes[i]!!
-
-        private fun room(i: Int): Long = if (refused[i]) 0L else probes[i]!!.cap - taken[i]
-
-        /**
-         * Probe until planning [left] batches over the probed machines gives what planning over
-         * all of them would. Unprobed machines have priority at most [ub], the next one's top
-         * priority. That holds once the probed machines above [ub] have room for every batch,
-         * or the rest fit one apiece on probed machines at [ub] that took nothing yet: those
-         * come first in order, so the plan's extras go to them before any unprobed machine.
-         */
-        fun probeEnoughFor(left: Long) {
-            var countedUb: Int? = null
-            var above = 0L
-            var fresh = 0L
-            fun count(i: Int) {
-                val ub = countedUb ?: return
-                val r = room(i)
-                if (r <= 0L) return
-                val p = probes[i]!!.priority
-                if (p > ub) above += r else if (p == ub && taken[i] == 0L) fresh++
-            }
-            fun recount() {
-                countedUb = if (probed < machines.size) machines[probed].topPriority else null
-                above = 0L
-                fresh = 0L
-                for (i in 0 until probed) count(i)
-            }
-            recount()
-            while (probed < machines.size) {
-                if (above >= left || fresh >= left - above) return
-                probes[probed] = probe(machines[probed])
-                probed++
-                // The next machine's priority only falls, so a recount happens once per tier.
-                if (probed < machines.size && machines[probed].topPriority == countedUb) count(probed - 1)
-                else recount()
-            }
-        }
-
-        /** Shares of [left] batches over the probed machines, by index into [machines]; the
-         *  array covers only the probed prefix, every later machine gets nothing. */
-        fun plan(left: Long): LongArray {
-            val room = LongArray(probed) { room(it) }
-            val priorities = IntArray(probed) { probes[it]!!.priority }
-            // Balanced on what each machine already took this call, so a refusal's
-            // leftovers even out the survivors instead of piling onto the first.
-            return MachineShares.plan(left, room, priorities, taken.copyOf(probed))
-        }
-    }
-
-    /** [lost]: a failed step couldn't pull every input it had placed back out. */
-    private class StepOutcome(val sent: Long, val reason: String?, val full: Boolean, val lost: Boolean = false)
-
-    /** Set when a rollback couldn't recover every item it placed. */
-    private class RouteLoss { var lost = false }
-
-    /** Send up to [maxBatches] whole batches a step at a time into the [slots]' cards,
-     *  stopping at the first step that won't fit. [scoped] slots hold one machine's cards,
-     *  and a failed step then pulls back only from those. */
+    /** Each step commits whole batches or reverses its own deliveries. */
     private fun sendSteps(
         handlerLevel: ServerLevel,
-        microSnapshot: NetworkSnapshot,
         cpu: CraftingCoreBlockEntity,
-        handlerBE: ProcessingHandlerBlockEntity,
         api: ProcessingStorageBlockEntity.ProcessingApiInfo,
         slots: List<StepSlot>,
         maxBatches: Long,
-        scoped: Boolean,
     ): StepOutcome {
         // At most one stack of each input per step, so the joint simulate stays close to
         // what the slot-by-slot real inserts do.
@@ -433,7 +293,7 @@ object BlockProcessingHandler {
         // Only a machine that refused the inputs is full. A route that failed for another
         // reason (no matching card, buffer short) keeps counting toward the retry limit.
         var full = false
-        val loss = RouteLoss()
+        if (slots.isEmpty()) return StepOutcome(maxBatches, null, false)
         while (sent < maxBatches) {
             val n = minOf(step, maxBatches - sent)
             if (!stepFits(handlerLevel, slots, n)) {
@@ -447,42 +307,28 @@ object BlockProcessingHandler {
                 full = slots.all { it.cards.isNotEmpty() }
                 break
             }
-            val moved = mutableListOf<Moved>()
-            var failed: StepSlot? = null
-            for (slot in slots) {
-                val count = slot.perBatch * n
-                if (routeInputAtomic(
-                        handlerLevel, microSnapshot, cpu, handlerBE,
-                        slot.key.itemId, slot.ingredient, count, slot.cards, loss,
-                    )
-                ) {
-                    moved += Moved(slot.key, slot.channelKey, count)
-                } else {
-                    failed = slot
-                    break
-                }
+            val transfers = StepTransfers<CardSnapshot, BufferKey.Key>()
+            val failed = slots.firstOrNull { slot ->
+                !routeInput(handlerLevel, cpu, slot, slot.perBatch * n, transfers)
             }
-            if (failed != null) {
-                if (unwindRoutedInputs(
-                        handlerLevel, microSnapshot, cpu, handlerBE, moved,
-                        if (scoped) slots.flatMap { it.cards }.distinct() else null,
-                    ) > 0L
-                ) loss.lost = true
+            if (failed == null) {
+                sent += n
+                continue
+            }
+            val missing = transfers.rollback { card, key, count ->
+                recover(handlerLevel, cpu, card, key, count)
+            }
+            if (missing > 0L) {
+                logger.warn("Block handler could not recover {} items for {}", missing, api.name)
+                return StepOutcome(sent, null, false, lost = true)
+            }
+            if (n == 1L) {
                 reason = "input ${failed.key.itemId} (channel ${failed.color.name.lowercase()}) couldn't route to a free destination"
-                // The simulate said the step fits but the real insert disagreed, and all of it
-                // came back. A backend that simulates each input on its own (ME) counts room
-                // the inputs share twice, so a smaller step may still go in: halve it, and
-                // stop once a single batch is refused or anything was lost.
-                if (!loss.lost && n > 1L) {
-                    step = n / 2L
-                    continue
-                }
                 break
             }
-            if (loss.lost) break
-            sent += n
+            step = n / 2L
         }
-        return StepOutcome(sent, reason, full, loss.lost)
+        return StepOutcome(sent, reason, full)
     }
 
     /** Whether [batches] batches of every slot fit at once. Slots are placed in route order,
@@ -518,100 +364,25 @@ object BlockProcessingHandler {
             true
         }
 
-    /**
-     * Atomic single-item route: pull [count] items of [itemId] from the CPU
-     * buffer and insert them across the [snapshot]'s channel-filtered storage
-     * cards. Returns true only when the full count fit; on false the buffer
-     * is bit-equal to its pre-call state (no partial commit).
-     *
-     * Cards are walked in priority order with each card's filter
-     * ([SideCapability.acceptsItem]) honoured, matching the routing model
-     * `network:insert` uses. A high-priority filtered card (e.g. "bamboo
-     * only") therefore takes its matching ingredient before a generic
-     * unfiltered card on the same channel does.
-     */
-    private fun routeInputAtomic(
+    /** stepFits checked all inputs together. Record what actually lands, and return
+     * only the unplaced portion here. The caller owns rollback of the entire step. */
+    private fun routeInput(
         level: ServerLevel,
-        snapshot: NetworkSnapshot,
         cpu: CraftingCoreBlockEntity,
-        @Suppress("UNUSED_PARAMETER") handlerBE: ProcessingHandlerBlockEntity,
-        itemId: String,
-        /** Recipe ingredient for this slot. Carries the full ItemStack
-         *  including components so a Potion-of-Strength recipe slot pulls
-         *  from the right buffer bucket and inserts the right variant into
-         *  the destination card. Null when the caller doesn't have the
-         *  ingredient (legacy path, treated as plain item). */
-        ingredient: damien.nodeworks.script.RecipeIngredient?,
+        slot: StepSlot,
         count: Long,
-        /** The slot's cards: on its channel, filter accepting it, in priority order. */
-        cards: List<CardSnapshot>,
-        /** Marked when the partial-commit rollback below can't recover everything. */
-        loss: RouteLoss? = null,
+        transfers: StepTransfers<CardSnapshot, BufferKey.Key>,
     ): Boolean {
-        val id = Identifier.tryParse(itemId) ?: return false
-        val item = BuiltInRegistries.ITEM.getValue(id) ?: return false
-        val bufferKey = ingredient?.bufferKey() ?: damien.nodeworks.script.BufferKey.Key(itemId, "")
-        val hasData = !bufferKey.isPlain
-
-        // [cards] are already channel- and filter-matched and sorted by priority
-        // descending, so walking in order targets filtered + high priority cards first.
-        if (cards.isEmpty()) return false
-
-        // The stack as it will really move, data included, so a slot already holding
-        // copies with the same data counts as room.
-        val probeStack = ingredient?.stack?.takeIf { !it.isEmpty && it.item == item } ?: ItemStack(item)
-        // Capacity probe in priority order. Sum simulateInsertItem across
-        // qualifying cards until either count is satisfied or we exhaust
-        // the list. The simulate primitive is item-only (no components),
-        // which can over-count capacity for slots that filter by component,
-        // but the worst case is an extra commit-then-rollback pass below.
-        var capacity = 0L
-        for (card in cards) {
-            if (capacity >= count) break
-            val dest = NetworkStorageHelper.getStorage(level, card) ?: continue
-            capacity += try {
-                simulateInsert(dest, probeStack, count - capacity)
-            } catch (_: Exception) { 0L }
-        }
-        if (capacity < count) return false
-
-        // Capacity check passed. Extract from buffer; if buffer somehow has
-        // fewer items than declared, return what we did extract and bail.
-        // Buffer-key match guarantees we pull the recipe's specific variant
-        // (Strength Potion bucket) rather than a generic potion.
-        val bufSrc = BufferSource(cpu, bufferKey, count)
-        // Snapshot the template BEFORE extracting. If this slot drains the
-        // bucket dry, BufferState wipes the bucket and the later template
-        // read returns EMPTY → destination card receives a bare uncraftable
-        // potion. Recipe ingredient stack is the fallback when the buffer
-        // somehow has no template (defensive only).
-        val capturedTemplate = bufSrc.template.let { tmpl ->
-            when {
-                !tmpl.isEmpty -> tmpl.copy()
-                ingredient != null -> ingredient.stack.copyWithCount(1)
-                else -> ItemStack(item)
-            }
-        }
+        val bufSrc = BufferSource(cpu, slot.key, count)
+        val variantStack = (bufSrc.template.takeUnless { it.isEmpty } ?: slot.ingredient.stack).copyWithCount(1)
         val extracted = bufSrc.extract(count)
         if (extracted < count) {
             bufSrc.returnUnused(extracted)
             return false
         }
-        val variantStack = capturedTemplate
-
-        // Commit in priority order. Each card takes whatever its remaining
-        // free space allows (per-card sim then real insert). We accumulate
-        // committed (card, amount) pairs so we can reverse them if a later
-        // card's tryInsertAll disagrees with its simulate - otherwise items
-        // already inserted into earlier cards would be silently stranded
-        // there when the outer caller treats this slot's `false` return as
-        // "nothing happened" and skips it in [unwindRoutedInputs].
         var remaining = extracted
-        val maxStack = item.getDefaultMaxStackSize().toLong()
-        // Variant hash so the rollback pulls back the exact same variant.
-        val variantHash = damien.nodeworks.script.BufferKey.componentsHash(variantStack)
-        val committed = ArrayList<Pair<CardSnapshot, Long>>(cards.size)
-        for (card in cards) {
+        val maxStack = variantStack.maxStackSize.toLong().coerceAtLeast(1L)
+        for (card in slot.cards) {
             if (remaining <= 0L) break
             val dest = NetworkStorageHelper.getStorage(level, card) ?: continue
             var sim = try {
@@ -633,51 +404,34 @@ object BlockProcessingHandler {
                 remaining -= inserted
                 sim -= inserted
             }
-            if (cardInserted > 0L) committed += card to cardInserted
+            transfers.record(card, slot.key, cardInserted)
         }
-        if (remaining > 0L) {
-            // Real insert accepted less than sim claimed (rare). Pull placed
-            // items back so the slot's net effect on buffer + cards is zero.
-            for ((card, amount) in committed) {
-                val storage = NetworkStorageHelper.getStorage(level, card)
-                if (storage == null) {
-                    // The block went away with the items in it: nothing to pull back.
-                    loss?.lost = true
-                    continue
-                }
-                // Variant-aware rollback so a sibling variant in the card
-                // can't be grabbed instead of the one we inserted.
-                val pulledStacks = try {
-                    PlatformServices.storage.extractStacksByPredicate(
-                        storage,
-                        { st ->
-                            val sid = net.minecraft.core.registries.BuiltInRegistries.ITEM.getKey(st.item)?.toString()
-                            sid == itemId && damien.nodeworks.script.BufferKey.componentsHash(st) == variantHash
-                        },
-                        amount,
-                    )
-                } catch (_: Exception) { emptyList() }
-                var totalPulled = 0L
-                for (stack in pulledStacks) {
-                    if (stack.isEmpty) continue
-                    val n = stack.count.toLong()
-                    // Back past capacity if need be: a buffer already over it from held
-                    // outputs must not turn a rollback into lost items.
-                    if (!cpu.addToBuffer(stack, n)) cpu.addToBufferForced(stack, n, false)
-                    totalPulled += n
-                }
-                if (totalPulled < amount) {
-                    loss?.lost = true
-                    logger.warn(
-                        "Block handler partial-commit rollback shortfall for {}: {} of {} items recovered from card",
-                        itemId, totalPulled, amount,
-                    )
-                }
-            }
-            bufSrc.returnUnused(remaining)
-            return false
+        bufSrc.returnUnused(remaining)
+        return remaining == 0L
+    }
+
+    private fun recover(
+        level: ServerLevel,
+        cpu: CraftingCoreBlockEntity,
+        card: CardSnapshot,
+        key: BufferKey.Key,
+        count: Long,
+    ): Long {
+        val storage = NetworkStorageHelper.getStorage(level, card) ?: return 0L
+        val pulled = try {
+            PlatformServices.storage.extractStacksByPredicate(storage, { stack ->
+                BuiltInRegistries.ITEM.getKey(stack.item).toString() == key.itemId &&
+                    BufferKey.componentsHash(stack) == key.componentsHash
+            }, count)
+        } catch (_: Exception) { return 0L }
+        var recovered = 0L
+        for (stack in pulled) {
+            if (stack.isEmpty) continue
+            val n = stack.count.toLong()
+            if (!cpu.addToBuffer(stack, n)) cpu.addToBufferForced(stack, n, false)
+            recovered += n
         }
-        return true
+        return recovered
     }
 
     /** How many of [stack]'s item, its data included, [dest] would take, up to [count]. */
@@ -689,7 +443,7 @@ object BlockProcessingHandler {
     }
 
     /** Cards on [channel] whose filter accepts this input, in priority order. Shared by
-     *  [routeInputAtomic] and [fittingBatches] so the probe and the route agree. */
+     *  [routeInput] and [fittingBatches] so the probe and the route agree. */
     private fun inputCards(
         level: ServerLevel,
         snapshot: NetworkSnapshot,
@@ -753,7 +507,6 @@ object BlockProcessingHandler {
             val (key, channelKey) = group
             val (ingr, count) = entry
             if (count <= 0L) continue
-            val item = ingr.stack.item
             val channel = ChannelFilter.Color(handlerBE.getInputChannel(channelKey))
             val need = count * best
             var capacity = 0L
@@ -769,75 +522,4 @@ object BlockProcessingHandler {
         }
         return best
     }
-
-    /** One routed slot: what moved, the authored key its channel is bound to, how many. */
-    private data class Moved(
-        val bufferKey: damien.nodeworks.script.BufferKey.Key,
-        val channelKey: damien.nodeworks.script.BufferKey.Key,
-        val count: Long,
-    )
-
-    /**
-     * Reverse of [routeInputAtomic]: pull each previously-moved input back
-     * out of the network cards and return it to the buffer. Used when a
-     * later input slot fails to route, so the invocation as a whole leaves
-     * the buffer untouched and the executor's conservation check passes.
-     *
-     * Best-effort: if a destination has been mutated externally between the
-     * insert and the rollback (unlikely under single-threaded server tick),
-     * we recover what we can, log the shortfall and return how many items it was.
-     */
-    private fun unwindRoutedInputs(
-        level: ServerLevel,
-        snapshot: NetworkSnapshot,
-        cpu: CraftingCoreBlockEntity,
-        handlerBE: ProcessingHandlerBlockEntity,
-        moved: List<Moved>,
-        /** Pull back only from these cards, the ones the step went into, or from any card. */
-        onlyCards: List<CardSnapshot>? = null,
-    ): Long {
-        var shortfall = 0L
-        val allCards = onlyCards ?: NetworkStorageHelper.getStorageCards(snapshot)
-        for ((bufferKey, channelKey, count) in moved) {
-            // Pull only from cards on the channel the forward route used. Items
-            // were JUST placed there a few microseconds ago; scanning the full
-            // network would let same-tick mutations from other devices steal
-            // items we're trying to recover.
-            val channel = ChannelFilter.Color(handlerBE.getInputChannel(channelKey))
-            val itemId = bufferKey.itemId
-            val wantHash = bufferKey.componentsHash
-            var stillNeeded = count
-            for (card in allCards) {
-                if (stillNeeded <= 0L) break
-                if (!channel.matches(card.channel)) continue
-                val storage = NetworkStorageHelper.getStorage(level, card) ?: continue
-                // Variant-aware unwind: narrow to the specific (itemId, hash)
-                // bucket so the rollback grabs the exact potion / dyed armor
-                // we just routed out, not a fresh swap that drifted in.
-                val pulledStacks = try {
-                    PlatformServices.storage.extractStacksByPredicate(storage, { stack ->
-                        val sid = net.minecraft.core.registries.BuiltInRegistries.ITEM.getKey(stack.item)?.toString()
-                        sid == itemId && damien.nodeworks.script.BufferKey.componentsHash(stack) == wantHash
-                    }, stillNeeded)
-                } catch (_: Exception) { emptyList() }
-                for (stack in pulledStacks) {
-                    if (stack.isEmpty) continue
-                    val n = stack.count.toLong()
-                    // Back past capacity if need be: a buffer already over it from held
-                    // outputs must not turn a rollback into lost items.
-                    if (!cpu.addToBuffer(stack, n)) cpu.addToBufferForced(stack, n, false)
-                    stillNeeded -= n
-                }
-            }
-            if (stillNeeded > 0L) {
-                shortfall += stillNeeded
-                logger.warn(
-                    "Block handler rollback shortfall for {}: {} of {} items lost in transit",
-                    itemId, stillNeeded, count,
-                )
-            }
-        }
-        return shortfall
-    }
 }
-
