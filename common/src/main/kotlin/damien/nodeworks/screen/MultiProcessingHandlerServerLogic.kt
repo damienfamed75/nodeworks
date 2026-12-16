@@ -42,7 +42,7 @@ object MultiProcessingHandlerServerLogic {
         }
         if (self.boundTag == tag) return
         val snapshot = ProcessingHandlerServerLogic.parentSnapshot(level, self)
-        val onNetwork = snapshot.processingApis.any { storage -> storage.apis.any { it.recipeTag == tag } }
+        val onNetwork = localApis(snapshot).any { it.recipeTag == tag }
         if (!onNetwork) return
         if (ProcessingHandlerServerLogic.tagClaimedBy(self, tag, snapshot) != null) return
         self.setBoundTag(tag)
@@ -59,13 +59,19 @@ object MultiProcessingHandlerServerLogic {
             if (tag.isNotEmpty() && ProcessingHandlerServerLogic.tagClaimedBy(self, tag, snapshot) != null) self.setBoundTag("")
         } else {
             for (name in self.savedSetNames()) {
-                // A set that left the network keeps its place, as it does in Recipes mode.
-                val api = snapshot.findProcessingApiByName(name)?.api ?: continue
-                if (ProcessingHandlerServerLogic.claimedBy(level, self, name, snapshot, api.recipeTag) != null) self.unbindSet(name)
+                // A set out of storage keeps its place unless someone else owns it now.
+                val tag = snapshot.findProcessingApiByName(name)?.api?.recipeTag.orEmpty()
+                if (ProcessingHandlerServerLogic.claimedBy(level, self, name, snapshot, tag) != null) self.unbindSet(name)
             }
         }
         self.setTagMode(enabled)
     }
+
+    /** Sets in this network's own Processing Storage, without those an antenna imports. */
+    private fun localApis(snapshot: damien.nodeworks.network.NetworkSnapshot) =
+        snapshot.processingApis.asSequence()
+            .filter { it.remoteNetworkId == null && it.remoteDimension == null && it.remoteTerminalPositions == null }
+            .flatMap { it.apis.asSequence() }
 
     fun buildOpenData(level: ServerLevel, entity: MultiProcessingHandlerBlockEntity): MultiProcessingHandlerOpenData {
         val snapshot = ProcessingHandlerServerLogic.parentSnapshot(level, entity)
@@ -84,7 +90,9 @@ object MultiProcessingHandlerServerLogic {
             .toList()
         // Every tag on the network with its sets. A bound tag no set carries any more
         // still shows, with no sets, so the player can see it and uncheck it.
-        val byTag = allApis.filter { it.recipeTag.isNotEmpty() }.groupBy { it.recipeTag }
+        // Only this network's own sets. One pulled in through a Receiver Antenna is
+        // handled on its provider network, a tag here would never reach it.
+        val byTag = localApis(snapshot).distinctBy { it.name }.filter { it.recipeTag.isNotEmpty() }.groupBy { it.recipeTag }
         val tagNames = (byTag.keys + listOfNotNull(entity.boundTag.takeIf { it.isNotEmpty() })).distinct().sorted()
             .take(MultiProcessingHandlerOpenData.MAX_TAGS_ON_WIRE)
         val tags = tagNames.map { tag ->

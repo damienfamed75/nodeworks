@@ -43,7 +43,9 @@ data class RecipeTagSuggestions(
             val source = (resolution as? CrystalBackedSource.Resolution.Success)?.source ?: return NONE
             val level = server.getLevel(source.dimension) ?: return NONE
             val snapshot = NetworkDiscovery.discoverNetwork(level, source.entryPoint)
+            // This network's own sets only, as the Multi-Processing Handler lists them.
             val tags = snapshot.processingApis.asSequence()
+                .filter { it.remoteDimension == null }
                 .flatMap { it.apis.asSequence() }
                 .map { it.recipeTag }
                 .filter { it.isNotEmpty() }

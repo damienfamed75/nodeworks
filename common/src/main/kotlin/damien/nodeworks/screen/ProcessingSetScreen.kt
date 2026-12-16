@@ -165,6 +165,9 @@ class ProcessingSetScreen(
     private var suggestionSelected = -1
     /** Closed by Escape, a pick or [+], reopened by typing. */
     private var suggestionsDismissed = false
+    /** A press the dropdown took. Its release is swallowed too, or vanilla would treat
+     *  it as a slot click on the inventory under the list. */
+    private var swallowRelease = false
 
     private var draggingBar = false
 
@@ -674,11 +677,15 @@ class ProcessingSetScreen(
         val picked = suggestionAt(mx, my)
         if (picked >= 0) {
             acceptTag(suggestionRows[picked])
+            swallowRelease = true
             return true
         }
         if (suggestionsOpen()) {
             val (sx, sy, sw, sh) = suggestionBounds().toList()
-            if (mx in sx until sx + sw && my in sy until sy + sh) return true
+            if (mx in sx until sx + sw && my in sy until sy + sh) {
+                swallowRelease = true
+                return true
+            }
         }
 
         // Defocus the timeout field on any click outside it so inventory shortcuts work again.
@@ -819,6 +826,10 @@ class ProcessingSetScreen(
     }
 
     override fun mouseReleased(event: MouseButtonEvent): Boolean {
+        if (swallowRelease) {
+            swallowRelease = false
+            return true
+        }
         val wasOurs = draggingBar || paintButton >= 0
         draggingBar = false
         paintButton = -1

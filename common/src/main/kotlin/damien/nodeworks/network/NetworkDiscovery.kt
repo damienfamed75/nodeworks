@@ -251,9 +251,31 @@ object NetworkDiscovery {
         assignAutoAliases(nodes, breakers, placers, users)
 
         return NetworkSnapshot(
-            nodes, crafters, variables, breakers, placers, users, cpus, processingApis, terminalPositions, controller,
+            nodes, crafters, variables, breakers, placers, users, cpus, unifyRecipeTags(processingApis), terminalPositions, controller,
             microAnchorIds = microAnchorIds,
         )
+    }
+
+    /** Copies of one recipe share an id, so the planner, the CPU and the handler lookup
+     *  may each pick a different copy. Give every copy the first non-empty recipe tag
+     *  among them, per provider network, so whichever copy is picked finds the same
+     *  handler. A copy the player left untagged joins its tagged twin. */
+    internal fun unifyRecipeTags(snapshots: List<ProcessingApiSnapshot>): List<ProcessingApiSnapshot> {
+        val tagOf = HashMap<Pair<UUID?, String>, String>()
+        for (snapshot in snapshots) {
+            for (api in snapshot.apis) {
+                if (api.recipeTag.isNotEmpty()) tagOf.putIfAbsent(snapshot.remoteNetworkId to api.name, api.recipeTag)
+            }
+        }
+        if (tagOf.isEmpty()) return snapshots
+        return snapshots.map { snapshot ->
+            var changed = false
+            val apis = snapshot.apis.map { api ->
+                val tag = tagOf[snapshot.remoteNetworkId to api.name] ?: return@map api
+                if (tag == api.recipeTag) api else { changed = true; api.copy(recipeTag = tag) }
+            }
+            if (changed) snapshot.copy(apis = apis) else snapshot
+        }
     }
 
     /** Assign `<base>_N` auto-aliases so every card / breaker / placer on the
