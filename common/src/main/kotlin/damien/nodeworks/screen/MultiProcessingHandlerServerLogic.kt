@@ -26,8 +26,9 @@ object MultiProcessingHandlerServerLogic {
         if (apiName in self.savedSetNames()) return
         if (self.savedSetNames().size >= ServerPolicy.current.multiHandlerMaxSets) return
         val snapshot = ProcessingHandlerServerLogic.parentSnapshot(level, self)
-        val api = snapshot.findProcessingApiByName(apiName)?.api ?: return
-        if (ProcessingHandlerServerLogic.claimedBy(level, self, apiName, snapshot, api.recipeTag) != null) return
+        snapshot.findProcessingApiByName(apiName) ?: return
+        val tag = ProcessingHandlerServerLogic.localRecipeTags(snapshot)[apiName] ?: ""
+        if (ProcessingHandlerServerLogic.claimedBy(level, self, apiName, snapshot, tag) != null) return
         self.bindSet(apiName)
     }
 
@@ -80,20 +81,26 @@ object MultiProcessingHandlerServerLogic {
             .distinctBy { it.name }
             .toList()
         // Tags count only on this network's own sets, see [localApis].
-        val localTagByName = HashMap<String, String>()
-        for (api in localApis(snapshot)) if (api.recipeTag.isNotEmpty()) localTagByName.putIfAbsent(api.name, api.recipeTag)
-        // The packet carries a capped number of sets. This Handler's own, its ticked sets
-        // and those of its tag, go first so a big network never cuts them off.
+        val localTagByName = ProcessingHandlerServerLogic.localRecipeTags(snapshot)
+        // The packet carries a capped number of sets. This Handler's own go first so a
+        // big network never cuts them off, those of the shown mode ahead of the other's.
         val saved = entity.savedSetNames().toHashSet()
+        val tag = entity.boundTag
         val ownFirst = allApis.sortedBy { api ->
-            api.name !in saved && (entity.boundTag.isEmpty() || localTagByName[api.name] != entity.boundTag)
+            val ticked = api.name in saved
+            val tagged = tag.isNotEmpty() && localTagByName[api.name] == tag
+            when {
+                if (entity.tagMode) tagged else ticked -> 0
+                ticked || tagged -> 1
+                else -> 2
+            }
         }
         val onNetwork = ownFirst.asSequence()
             .take(MultiProcessingHandlerOpenData.MAX_SETS_ON_WIRE)
             .map { api ->
                 MultiProcessingHandlerOpenData.SetEntry(
                     ProcessingHandlerOpenData.AvailableSet(api.name, api.inputs, api.outputs),
-                    ProcessingHandlerServerLogic.claimedBy(level, entity, api.name, snapshot, api.recipeTag) ?: "",
+                    ProcessingHandlerServerLogic.claimedBy(level, entity, api.name, snapshot, localTagByName[api.name] ?: "") ?: "",
                     localTagByName[api.name] ?: "",
                 )
             }

@@ -64,6 +64,18 @@ object ProcessingHandlerServerLogic {
         return "a handler at ${byTag.x}, ${byTag.y}, ${byTag.z} (tag $recipeTag)"
     }
 
+    /** Set name -> tag for the sets in the network's own storage. A tag claims only
+     *  these, a copy an antenna brings in is handled on its own network. Claim checks
+     *  take the tag from here, never from whichever copy discovery found first. */
+    fun localRecipeTags(parentSnapshot: damien.nodeworks.network.NetworkSnapshot): Map<String, String> {
+        val tags = HashMap<String, String>()
+        for (snapshot in parentSnapshot.processingApis) {
+            if (snapshot.remoteNetworkId != null || snapshot.remoteDimension != null || snapshot.remoteTerminalPositions != null) continue
+            for (api in snapshot.apis) if (api.recipeTag.isNotEmpty()) tags.putIfAbsent(api.name, api.recipeTag)
+        }
+        return tags
+    }
+
     /** Who else owns the recipe tag [recipeTag] on the parent network, or null. Only
      *  one tag-mode Handler per network may own a tag. */
     fun tagClaimedBy(
@@ -99,7 +111,7 @@ object ProcessingHandlerServerLogic {
         val match = parentSnapshot.processingApis
             .flatMap { it.apis }
             .firstOrNull { it.name == apiName } ?: return
-        if (isSetClaimedByOther(level, self, apiName, match.recipeTag)) return
+        if (claimedBy(level, self, apiName, parentSnapshot, localRecipeTags(parentSnapshot)[apiName] ?: "") != null) return
         self.bindToProcessingSet(apiName, match.inputs)
     }
 
@@ -115,9 +127,10 @@ object ProcessingHandlerServerLogic {
             level, entity.blockPos.relative(entity.backFace),
         )
         val allOnNetwork = parentSnapshot.processingApis.flatMap { it.apis }
+        val localTags = localRecipeTags(parentSnapshot)
         val available = allOnNetwork
             .filter { it.name != entity.processingApiName }
-            .filter { claimedBy(level, entity, it.name, parentSnapshot, it.recipeTag) == null }
+            .filter { claimedBy(level, entity, it.name, parentSnapshot, localTags[it.name] ?: "") == null }
             .map { ProcessingHandlerOpenData.AvailableSet(it.name, it.inputs, it.outputs) }
         val boundOnNetwork = allOnNetwork.firstOrNull { it.name == entity.processingApiName }
         val boundSet = boundOnNetwork?.let {
