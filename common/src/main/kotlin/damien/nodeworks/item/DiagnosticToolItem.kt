@@ -256,9 +256,8 @@ class DiagnosticToolItem(properties: Properties) : Item(properties) {
                 }
                 is damien.nodeworks.block.entity.MultiProcessingHandlerBlockEntity -> {
                     val names = entity.boundSetNames()
-                    val tags = entity.boundRecipeTags()
                     details.add(when {
-                        entity.tagMode -> if (tags.isEmpty()) "Not bound" else "Tags: ${tags.joinToString(", ")}"
+                        entity.tagMode -> if (entity.boundTag.isEmpty()) "Not bound" else "Tag: ${entity.boundTag}"
                         names.isEmpty() -> "Not bound"
                         else -> "Recipes: ${names.size}"
                     })

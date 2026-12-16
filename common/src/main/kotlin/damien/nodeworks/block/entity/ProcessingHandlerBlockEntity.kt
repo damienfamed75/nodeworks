@@ -117,7 +117,7 @@ open class ProcessingHandlerBlockEntity(
 
     /** Recipe tags this Handler answers for: every set carrying one is its own, unless
      *  another Handler is bound to that set by name. Empty except for a Multi-Processing
-     *  Handler in tag mode. */
+     *  Handler in tag mode, which has at most one. */
     open fun boundRecipeTags(): List<String> = emptyList()
 
     /** [handles] for a set known only by name: a tag-mode Handler looks the set's tag up

@@ -254,8 +254,8 @@ class ProcessingSet(properties: Properties) : Item(properties) {
         }
 
         /** The player's tag for this set, such as `smelting`, or empty for none. A
-         *  Multi-Processing Handler in tag mode handles every set carrying one of its
-         *  tags. Not part of the recipe id: retagging a set keeps every binding it has. */
+         *  Multi-Processing Handler in tag mode handles every set carrying its tag.
+         *  Not part of the recipe id: retagging a set keeps every binding it has. */
         fun getRecipeTag(stack: ItemStack): String {
             val customData = stack.get(DataComponents.CUSTOM_DATA) ?: return ""
             return RecipeTags.normalize(customData.copyTag().getStringOr(RECIPE_TAG_KEY, ""))

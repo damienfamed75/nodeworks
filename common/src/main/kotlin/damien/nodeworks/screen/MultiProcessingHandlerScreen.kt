@@ -39,7 +39,8 @@ import net.minecraft.world.item.DyeColor
  *
  * The mode button beside the search box switches to Tags mode, where the list holds
  * the recipe tags on the parent network instead, one short row per tag with its
- * sets' outputs, and a checked tag hands every set carrying it to this Handler.
+ * sets' outputs. One tag can be checked, and it hands every set carrying it to this
+ * Handler. Checking another tag moves the check, there is no counter in this mode.
  *
  * The bound list and channels are read live from the client block entity each frame.
  * The set list comes from the menu and is rebuilt only when a state sync arrives.
@@ -204,7 +205,9 @@ class MultiProcessingHandlerScreen(
      *  otherwise what the server sent with the menu. */
     private fun boundNames(): List<String> = entity()?.savedSetNames() ?: menu.bound
 
-    private fun boundTags(): List<String> = entity()?.savedRecipeTags() ?: menu.boundTags
+    /** The one tag of tag mode as a list of none or one, so it diffs like [boundNames]. */
+    private fun boundTags(): List<String> =
+        listOfNotNull((entity()?.boundTag ?: menu.boundTag).takeIf { it.isNotEmpty() })
 
     private fun tagMode(): Boolean = entity()?.tagMode ?: menu.tagMode
 
@@ -303,8 +306,10 @@ class MultiProcessingHandlerScreen(
     }
 
     private fun drawCounter(graphics: GuiGraphicsExtractor) {
-        val cap = if (frameTagMode) menu.maxTags else menu.maxSets
-        val used = if (frameTagMode) frameBoundTags.size else frameBound.size
+        // Tags mode holds one tag, a count of it would say nothing.
+        if (frameTagMode) return
+        val cap = menu.maxSets
+        val used = frameBound.size
         val text = "$used/$cap"
         val x = leftPos + IMAGE_W - OUTER_PAD - font.width(text)
         val y = topPos + SEARCH_Y + (SEARCH_H - font.lineHeight) / 2 + 1
@@ -322,8 +327,8 @@ class MultiProcessingHandlerScreen(
         if (hover) queueTooltip(
             mouseX, mouseY,
             if (frameTagMode) "Mode: Tags" else "Mode: Recipes",
-            if (frameTagMode) "Handles every set carrying a checked tag" else "Handles each checked set",
-            "Click to switch, each mode keeps its own list",
+            if (frameTagMode) "Handles every set carrying the checked tag" else "Handles each checked set",
+            "Click to switch, each mode keeps its own choice",
         )
     }
 
@@ -416,9 +421,7 @@ class MultiProcessingHandlerScreen(
         NineSlice.PANEL_INSET.draw(graphics, panelX, panelY, LIST_W, LIST_H)
         val (interiorX, interiorY, interiorW, _) = listInterior().toList()
 
-        val bound = frameBoundTags.toHashSet()
-        val cap = menu.maxTags
-        val full = bound.size >= cap
+        val current = frameBoundTags.firstOrNull()
 
         for (visibleIdx in 0 until VISIBLE_TAG_ROWS) {
             val rowY = interiorY + visibleIdx * TAG_ROW_H
@@ -429,12 +432,8 @@ class MultiProcessingHandlerScreen(
             val idx = scroll + visibleIdx
             if (idx >= tagRows.size) continue
             val row = tagRows[idx]
-            val checked = row.tag in bound
-            val reason = when {
-                row.claimedBy.isNotEmpty() -> "Handled by ${row.claimedBy}"
-                !checked && full -> "Limit reached, $cap of $cap tags"
-                else -> null
-            }
+            val checked = row.tag == current
+            val reason = if (row.claimedBy.isNotEmpty()) "Handled by ${row.claimedBy}" else null
             val rowBottom = rowY + TAG_ROW_H - SEPARATOR_OVERLAP
             val innerH = TAG_ROW_H - SEPARATOR_OVERLAP
 
@@ -473,7 +472,11 @@ class MultiProcessingHandlerScreen(
                 }
                 queueTooltip(
                     mouseX, mouseY, row.tag, sets,
-                    if (checked) "Click to stop handling" else "Click to handle every set with this tag",
+                    when {
+                        checked -> "Click to stop handling"
+                        current != null -> "Click to handle this tag instead of $current"
+                        else -> "Click to handle every set with this tag"
+                    },
                 )
             }
         }
@@ -613,10 +616,8 @@ class MultiProcessingHandlerScreen(
             val idx = scroll + (my - interiorY) / TAG_ROW_H
             if (idx < tagRows.size) {
                 val row = tagRows[idx]
-                val bound = boundTags()
-                val checked = row.tag in bound
-                val blocked = row.claimedBy.isNotEmpty() || (!checked && bound.size >= menu.maxTags)
-                if (!blocked) {
+                val checked = row.tag in boundTags()
+                if (row.claimedBy.isEmpty()) {
                     playClickSound()
                     PlatformServices.clientNetworking.sendToServer(
                         MultiProcessingHandlerToggleTagPayload(menu.devicePos, row.tag, !checked)

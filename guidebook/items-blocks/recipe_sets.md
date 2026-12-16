@@ -100,7 +100,7 @@ Right-click to open. The GUI has:
 - **Clear All**: resets everything.
 - **Tag field**: an optional word such as `smelting` that groups this recipe
   with others. A [Multi-Processing Handler](./multi_processing_handler.md#tags-mode)
-  in Tags mode handles every Set carrying one of its tags. Each Set has at most
+  in Tags mode handles every Set carrying its tag. Each Set has at most
   one tag, empty means none. See [Recipe tags](#recipe-tags).
 
 Per-slot counts are adjusted by scrolling over a filled slot (scroll up +1,

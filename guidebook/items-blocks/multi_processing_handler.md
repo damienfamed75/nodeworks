@@ -65,11 +65,11 @@ the recipes, each with how many Processing Sets carry it. Tick a tag and the
 Handler takes every Set with that tag, including Sets you tag and add later,
 with no trip back to the GUI.
 
-- A Handler in Tags mode can own up to 4 tags, a limit the server config sets.
+- A Handler in Tags mode handles one tag. Ticking another tag switches to it.
 - Only one Handler per network can own a tag. A tag another Handler owns is greyed out.
 - A Set ticked on a Handler in Recipes mode, or claimed by a script, stays
   with that owner even when it carries a tag another Handler has.
-- Each mode keeps its own list, so switching back and forth loses nothing.
+- Each mode keeps its own choice, so switching back and forth loses nothing.
   Only the shown mode is active.
 
 ## Channels

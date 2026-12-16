@@ -31,22 +31,21 @@ object MultiProcessingHandlerServerLogic {
         self.bindSet(apiName)
     }
 
-    /** Bind or unbind one recipe tag, under the same rules as [toggle]: the tag must be
-     *  on a set on the parent network, owned by no other Handler there, and fit the cap. */
+    /** Bind the recipe tag in place of the current one, or unbind it. A bind must find
+     *  the tag on a set on the parent network and see no other Handler owning it there. */
     fun toggleTag(level: ServerLevel, self: MultiProcessingHandlerBlockEntity, rawTag: String, selected: Boolean) {
         val tag = RecipeTags.normalize(rawTag)
         if (tag.isEmpty()) return
         if (!selected) {
-            self.unbindTag(tag)
+            if (self.boundTag == tag) self.setBoundTag("")
             return
         }
-        if (tag in self.savedRecipeTags()) return
-        if (self.savedRecipeTags().size >= ServerPolicy.current.multiHandlerMaxTags) return
+        if (self.boundTag == tag) return
         val snapshot = ProcessingHandlerServerLogic.parentSnapshot(level, self)
         val onNetwork = snapshot.processingApis.any { storage -> storage.apis.any { it.recipeTag == tag } }
         if (!onNetwork) return
         if (ProcessingHandlerServerLogic.tagClaimedBy(self, tag, snapshot) != null) return
-        self.bindTag(tag)
+        self.setBoundTag(tag)
     }
 
     /** Switch between Recipes and Tags mode. Whatever another Handler or a script took
@@ -56,9 +55,8 @@ object MultiProcessingHandlerServerLogic {
         if (self.tagMode == enabled) return
         val snapshot = ProcessingHandlerServerLogic.parentSnapshot(level, self)
         if (enabled) {
-            for (tag in self.savedRecipeTags()) {
-                if (ProcessingHandlerServerLogic.tagClaimedBy(self, tag, snapshot) != null) self.unbindTag(tag)
-            }
+            val tag = self.boundTag
+            if (tag.isNotEmpty() && ProcessingHandlerServerLogic.tagClaimedBy(self, tag, snapshot) != null) self.setBoundTag("")
         } else {
             for (name in self.savedSetNames()) {
                 // A set that left the network keeps its place, as it does in Recipes mode.
@@ -87,7 +85,7 @@ object MultiProcessingHandlerServerLogic {
         // Every tag on the network with its sets. A bound tag no set carries any more
         // still shows, with no sets, so the player can see it and uncheck it.
         val byTag = allApis.filter { it.recipeTag.isNotEmpty() }.groupBy { it.recipeTag }
-        val tagNames = (byTag.keys + entity.savedRecipeTags()).distinct().sorted()
+        val tagNames = (byTag.keys + listOfNotNull(entity.boundTag.takeIf { it.isNotEmpty() })).distinct().sorted()
             .take(MultiProcessingHandlerOpenData.MAX_TAGS_ON_WIRE)
         val tags = tagNames.map { tag ->
             val sets = byTag[tag].orEmpty()
@@ -118,8 +116,7 @@ object MultiProcessingHandlerServerLogic {
             outputChannelId = entity.outputChannel.id,
             sets = sets,
             tagMode = entity.tagMode,
-            maxTags = ServerPolicy.current.multiHandlerMaxTags,
-            boundTags = entity.savedRecipeTags(),
+            boundTag = entity.boundTag,
             tags = tags,
         )
     }

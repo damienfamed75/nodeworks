@@ -19,9 +19,8 @@ data class MultiProcessingHandlerOpenData(
     val outputChannelId: Int,
     val sets: List<SetEntry>,
     val tagMode: Boolean = false,
-    val maxTags: Int = 0,
-    /** The tags this Handler keeps for tag mode, whichever mode it is in. */
-    val boundTags: List<String> = emptyList(),
+    /** The tag this Handler keeps for tag mode, whichever mode it is in. Empty for none. */
+    val boundTag: String = "",
     val tags: List<TagEntry> = emptyList(),
 ) {
     /** One Processing Set on the parent network. [claimedBy] names what else handles
@@ -63,9 +62,7 @@ data class MultiProcessingHandlerOpenData(
                         sets.add(SetEntry(set, claimedBy))
                     }
                     val tagMode = buf.readBoolean()
-                    val maxTags = buf.readVarInt()
-                    val boundTagCount = buf.readVarInt().coerceIn(0, MAX_TAGS_ON_WIRE)
-                    val boundTags = List(boundTagCount) { buf.readUtf(RecipeTags.MAX_LENGTH) }
+                    val boundTag = buf.readUtf(RecipeTags.MAX_LENGTH)
                     val tagCount = buf.readVarInt().coerceIn(0, MAX_TAGS_ON_WIRE)
                     val regBuf = buf as net.minecraft.network.RegistryFriendlyByteBuf
                     val tags = List(tagCount) {
@@ -75,7 +72,7 @@ data class MultiProcessingHandlerOpenData(
                         val icons = List(iconCount) { net.minecraft.world.item.ItemStack.OPTIONAL_STREAM_CODEC.decode(regBuf) }
                         TagEntry(tag, setCount, icons, buf.readUtf(MAX_CLAIM))
                     }
-                    return MultiProcessingHandlerOpenData(pos, maxSets, bound, inputChannel, outputChannel, sets, tagMode, maxTags, boundTags, tags)
+                    return MultiProcessingHandlerOpenData(pos, maxSets, bound, inputChannel, outputChannel, sets, tagMode, boundTag, tags)
                 }
 
                 override fun encode(buf: FriendlyByteBuf, data: MultiProcessingHandlerOpenData) {
@@ -91,10 +88,7 @@ data class MultiProcessingHandlerOpenData(
                         buf.writeUtf(entry.claimedBy, MAX_CLAIM)
                     }
                     buf.writeBoolean(data.tagMode)
-                    buf.writeVarInt(data.maxTags)
-                    val boundTags = data.boundTags.take(MAX_TAGS_ON_WIRE)
-                    buf.writeVarInt(boundTags.size)
-                    for (tag in boundTags) buf.writeUtf(tag, RecipeTags.MAX_LENGTH)
+                    buf.writeUtf(data.boundTag, RecipeTags.MAX_LENGTH)
                     val tags = data.tags.take(MAX_TAGS_ON_WIRE)
                     buf.writeVarInt(tags.size)
                     val regBuf = buf as net.minecraft.network.RegistryFriendlyByteBuf

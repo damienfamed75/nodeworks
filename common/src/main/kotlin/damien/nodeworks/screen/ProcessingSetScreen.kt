@@ -467,7 +467,7 @@ class ProcessingSetScreen(
                 mouseX, mouseY,
                 "Recipe tag",
                 "A Multi-Processing Handler in Tags mode",
-                "handles every set with one of its tags.",
+                "handles every set with its tag.",
                 "Right-click to clear.",
             )
         }
