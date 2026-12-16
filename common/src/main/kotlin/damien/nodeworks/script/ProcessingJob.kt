@@ -272,6 +272,7 @@ class ProcessingJob(
                     onComplete = { success -> pendingResult.complete(success) },
                     label = "pull:${api.name}",
                     targets = activeTargets,
+                    machines = machinesOf(pullTargets, pullDimension ?: level.dimension()),
                 )
                 scheduler.addPendingJob(pending)
                 invocationPulls.add(pending)
@@ -617,6 +618,12 @@ class ProcessingJob(
         holdInBuffer(stack.copyWithCount(left), left.toLong(), networkFull = true)
     }
 
+    private fun machinesOf(
+        targets: List<Pair<net.minecraft.core.BlockPos, net.minecraft.core.Direction>>,
+        dimension: net.minecraft.resources.ResourceKey<net.minecraft.world.level.Level>,
+    ): Set<net.minecraft.core.GlobalPos> =
+        targets.map { net.minecraft.core.GlobalPos.of(dimension, it.first) }.toSet()
+
     /**
      * Public entry for resume / block-handler polling, bypasses the Lua API.
      *
@@ -631,6 +638,9 @@ class ProcessingJob(
         getters: List<CardHandle.StorageGetter>,
         pullTargets: List<Pair<net.minecraft.core.BlockPos, net.minecraft.core.Direction>> = emptyList(),
         dimension: net.minecraft.resources.ResourceKey<net.minecraft.world.level.Level>? = null,
+        /** The machines this poll waits on, for busy checks. Defaults to [pullTargets]; the
+         *  resume path passes its saved targets here while leaving [pullTargets] empty. */
+        machines: Set<net.minecraft.core.GlobalPos> = machinesOf(pullTargets, dimension ?: level.dimension()),
     ) {
         pullDimension = dimension
         pullSlots = emptyList()
@@ -658,6 +668,7 @@ class ProcessingJob(
             onComplete = { success -> pendingResult.complete(success) },
             label = "resume:${api.name}",
             targets = activeTargets,
+            machines = machines,
         )
         scheduler.addPendingJob(pending)
         pulls.add(pending)

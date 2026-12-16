@@ -1606,7 +1606,17 @@ class CpuOpExecutor(private val cpu: CraftingCoreBlockEntity) : CraftScheduler.O
                 // block path guarantees no buffer mutation on routing failure
                 // (its atomic route + rollback) so no ProcessState exists to
                 // clear - pass null.
-                scheduleRetry(op, null, invokeResult.reason)
+                if (invokeResult.machineFull && BlockProcessingHandler.machineBusy(handlerBE)) {
+                    // Busy with another job, which frees its slots as it finishes: wait
+                    // without using up retries. Only a full machine with nothing running
+                    // in it counts toward the limit.
+                    processRetries.remove(op.id)
+                    HandlerReservations.release(owner, op.id)
+                    op.readyAt = ((cpu.level as? ServerLevel)?.gameTime ?: 0L) + RETRY_BACKOFF_TICKS
+                    CraftScheduler.OpResult.Deferred
+                } else {
+                    scheduleRetry(op, null, invokeResult.reason)
+                }
             }
             is BlockProcessingHandler.InvokeResult.Failed -> {
                 processRetries.remove(op.id)
@@ -1640,10 +1650,10 @@ class CpuOpExecutor(private val cpu: CraftingCoreBlockEntity) : CraftScheduler.O
         else inputs
         // The probe is an upper bound, it checks each input on its own. The call itself
         // sends whole batches a step at a time and stops at the first one that won't fit.
+        // When the probe sees no room, one batch still goes to the call: its simulate moves
+        // nothing on refusal and says whether the machine itself is full or the route failed.
         val batches = BlockProcessingHandler.fittingBatches(apiMatch.api, handlerBE, remaining, probeInputs, channelKeys)
-        if (batches <= 0L) {
-            return BlockProcessingHandler.InvokeResult.Retry("the machine has no room for even one batch of '${apiMatch.api.name}'")
-        }
+            .coerceAtLeast(1L)
         // "Metadata: Any" moves the kinds of copy in the buffer, data and all.
         val callInputs = dispatchInputs(op, apiMatch.api, inputs.map { it.count.toLong() * batches })
             ?: return BlockProcessingHandler.InvokeResult.Retry("the buffer can't cover '${apiMatch.api.name}' from one kind of each input")
@@ -1793,7 +1803,12 @@ class CpuOpExecutor(private val cpu: CraftingCoreBlockEntity) : CraftScheduler.O
         // A target the handler limited to some slots stays limited to them.
         val getters = ProcessingJob.targetGetters(targetLevel, info.pullTargets, null, info.pullSlots)
         cpu.setCrafting(true, outputItemId.substringAfter(':').replace('_', ' '))
-        resumeJob.startPoll(getters)
+        // No pull targets keeps the greedy paths off for a resumed job, but the machines
+        // still mark it busy so an op waiting for room there doesn't use up its retries.
+        resumeJob.startPoll(
+            getters,
+            machines = info.pullTargets.map { net.minecraft.core.GlobalPos.of(targetLevel.dimension(), it.first) }.toSet(),
+        )
 
         // If startPoll completed synchronously (items already waiting in the machine when
         // we ticked), don't bother stashing state, collapse straight to Completed/Failed.
