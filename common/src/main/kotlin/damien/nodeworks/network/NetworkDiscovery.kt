@@ -488,6 +488,18 @@ data class NetworkSnapshot(
             .sortedByDescending { (it.capability as damien.nodeworks.card.StorageSideCapability).priority }
     }
 
+    /** Whether two Storage Cards face one block through different faces. The inventory
+     *  cache reads each block once, so the other face's view can hold items it doesn't
+     *  list. Lazy and on the shared snapshot, so it's worked out once per walk. */
+    val hasMultiFaceStorage: Boolean by lazy {
+        val faces = HashMap<BlockPos, net.minecraft.core.Direction>()
+        storageCards.any { card ->
+            val cap = card.capability as damien.nodeworks.card.StorageSideCapability
+            val seen = faces.putIfAbsent(cap.adjacentPos, cap.defaultFace)
+            seen != null && seen != cap.defaultFace
+        }
+    }
+
     /** Alias → card lookup, populated on first read. The literal [CardSnapshot.alias]
      *  wins, [effectiveAlias] entries only fill in keys the literal didn't claim,
      *  which mirrors the documented "first match" / "auto-suffixed fallback" rule

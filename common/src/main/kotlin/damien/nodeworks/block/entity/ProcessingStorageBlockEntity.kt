@@ -64,23 +64,49 @@ class ProcessingStorageBlockEntity(
         for (i in 0 until TOTAL_SLOTS) {
             val stack = items[i]
             if (stack.isEmpty || stack.item !is ProcessingSet) continue
-            val metadataAny = ProcessingSet.isMetadataAny(stack)
-            // Metadata: Any keys every input on its plain item, so the planner counts any
-            // copy. The CPU pulls copies with their data and the handler gets the real ones.
-            val inputs = ProcessingSet.getInputs(stack, registries).let { list ->
-                if (!metadataAny) list
-                else list.map { if (it.stack.componentsPatch.size() == 0) it else it.copy(stack = ItemStack(it.stack.item)) }
-            }
-            val outputs = ProcessingSet.getOutputs(stack, registries)
-            val timeout = ProcessingSet.getTimeout(stack)
-            val serial = ProcessingSet.isSerial(stack)
-            val fuzzy = ProcessingSet.isFuzzy(stack)
-            // A set with no guaranteed output can't be counted on, so it isn't a recipe.
-            if (outputs.none { !it.optional }) continue
-            val name = ProcessingSet.computeRecipeId(stack, registries)
-            result.add(ProcessingApiInfo(name, inputs, outputs, timeout, serial, fuzzy, metadataAny, recipeTag = ProcessingSet.getRecipeTag(stack)))
+            decodedApi(i, stack, registries)?.let { result.add(it) }
         }
         return result
+    }
+
+    /** One slot's decoded recipe, and what it was decoded from. Every network walk asks
+     *  for every set, and decoding one copies its data, runs the codecs and hashes its
+     *  recipe id, so the result is kept until the slot holds a different stack or the
+     *  stack's data is replaced. Components are immutable, an edit sets a new value. */
+    private class DecodedSlot(
+        val stack: ItemStack,
+        val data: net.minecraft.world.item.component.CustomData?,
+        val registries: HolderLookup.Provider,
+        val api: ProcessingApiInfo?,
+    )
+
+    private val decoded = arrayOfNulls<DecodedSlot>(TOTAL_SLOTS)
+
+    private fun decodedApi(slot: Int, stack: ItemStack, registries: HolderLookup.Provider): ProcessingApiInfo? {
+        val data = stack.get(net.minecraft.core.component.DataComponents.CUSTOM_DATA)
+        val hit = decoded[slot]
+        if (hit != null && hit.stack === stack && hit.data === data && hit.registries === registries) return hit.api
+        val api = decodeApi(stack, registries)
+        decoded[slot] = DecodedSlot(stack, data, registries, api)
+        return api
+    }
+
+    private fun decodeApi(stack: ItemStack, registries: HolderLookup.Provider): ProcessingApiInfo? {
+        val metadataAny = ProcessingSet.isMetadataAny(stack)
+        // Metadata: Any keys every input on its plain item, so the planner counts any
+        // copy. The CPU pulls copies with their data and the handler gets the real ones.
+        val inputs = ProcessingSet.getInputs(stack, registries).let { list ->
+            if (!metadataAny) list
+            else list.map { if (it.stack.componentsPatch.size() == 0) it else it.copy(stack = ItemStack(it.stack.item)) }
+        }
+        val outputs = ProcessingSet.getOutputs(stack, registries)
+        val timeout = ProcessingSet.getTimeout(stack)
+        val serial = ProcessingSet.isSerial(stack)
+        val fuzzy = ProcessingSet.isFuzzy(stack)
+        // A set with no guaranteed output can't be counted on, so it isn't a recipe.
+        if (outputs.none { !it.optional }) return null
+        val name = ProcessingSet.computeRecipeId(stack, registries)
+        return ProcessingApiInfo(name, inputs, outputs, timeout, serial, fuzzy, metadataAny, recipeTag = ProcessingSet.getRecipeTag(stack))
     }
 
     /** All Processing Sets from this block plus every face-adjacent ProcessingStorage in the cluster. */

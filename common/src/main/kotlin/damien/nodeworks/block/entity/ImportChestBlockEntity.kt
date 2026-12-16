@@ -58,6 +58,8 @@ class ImportChestBlockEntity(
 ) : BlockEntity(ModBlockEntities.IMPORT_CHEST, pos, state), Container, Connectable, LidBlockEntity {
 
     companion object {
+        /** How old a network snapshot an import may reuse. */
+        private const val SNAPSHOT_MAX_AGE_TICKS = 20L
         const val SLOT_COUNT = 9
         const val DEFAULT_TICK_INTERVAL = 20
         const val MIN_TICK_INTERVAL = 1
@@ -189,12 +191,16 @@ class ImportChestBlockEntity(
         // are real, routable networks too - the controller-only gate
         // silently disabled the chest on every micro-net.
         if (networkId == null) return
-        val snapshot = damien.nodeworks.network.NetworkDiscovery.discoverNetwork(level, worldPosition)
+        // A snapshot up to a second old will do, as for the Transfer Cards. Changes to the
+        // network itself drop it, the card inventories are read live.
+        val snapshot = damien.nodeworks.network.NetworkDiscovery.discoverNetwork(
+            level, worldPosition, maxAgeTicks = SNAPSHOT_MAX_AGE_TICKS,
+        )
 
         // The cache lookup here is best-effort, used to fire onInserted hooks for the
         // Inventory Terminal's delta sync. Null when no consumer has opened a cache yet,
         // the helpers tolerate that.
-        val cache = damien.nodeworks.script.NetworkInventoryCache.existing(level, worldPosition)
+        val cache = damien.nodeworks.script.NetworkInventoryCache.existing(snapshot.networkId)
 
         val cursor = if (roundRobin) roundRobinCursor else null
         var changed = false
@@ -298,6 +304,10 @@ class ImportChestBlockEntity(
     fun recheckOpen() {
         if (isRemoved) return
         val lvl = level ?: return
+        // The recheck searches for entities around the chest. Only an open chest can
+        // have a player who walked off without closing it, and vanilla rechecks every
+        // five ticks too.
+        if (openersCounter.openerCount <= 0 || lvl.gameTime % 5L != 0L) return
         openersCounter.recheckOpeners(lvl, worldPosition, blockState)
     }
 

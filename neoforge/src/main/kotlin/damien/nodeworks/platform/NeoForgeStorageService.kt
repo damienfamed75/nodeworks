@@ -262,14 +262,28 @@ class NeoForgeStorageService : StorageService {
         // stopped, and the cursor lands after the last slot that gave something up so
         // the next call carries on from there instead of rescanning the start.
         val start = cursor?.slot?.takeIf { it in 0 until slots } ?: 0
+        cursor?.heldSlot = false
         var lastTaken = -1
+        // Asking a big storage for its size can cost a lookup of its own, so it is read once
+        // and again after each extract, the change most likely to resize it. NeoForge asks
+        // dynamically sized handlers to accept indices below a size they reported earlier,
+        // so a size that went stale in between reads as an empty slot, not an error.
+        var liveSlots = slots
         for (i in 0 until slots) {
             val slot = (start + i) % slots
             if (remaining <= 0L) {
-                cursor?.slot = slot
+                // With [ScanCursor.holdPartialSlot], a request that ran out partway through
+                // the last slot taken from starts on that slot again next call, rather than
+                // going all the way round a big storage to get back to it.
+                val hold = cursor != null && cursor.holdPartialSlot &&
+                    cursor.holdStreak < ScanCursor.MAX_HOLD_STREAK &&
+                    lastTaken in 0 until liveSlots && !handler.getStackInSlot(lastTaken).isEmpty
+                cursor?.heldSlot = hold
+                cursor?.holdStreak = if (hold) cursor.holdStreak + 1 else 0
+                cursor?.slot = if (hold) lastTaken else slot
                 return out
             }
-            if (slot >= handler.slots) continue
+            if (slot >= liveSlots) continue
             val stack = handler.getStackInSlot(slot)
             if (stack.isEmpty) continue
             // Predicate sees the full slot stack so the caller can match on
@@ -277,7 +291,10 @@ class NeoForgeStorageService : StorageService {
             // every variant of `minecraft:potion`).
             if (!filter(stack)) continue
             val got = drainSlot(handler, slot, remaining) { out.add(it) }
-            if (got > 0L) lastTaken = slot
+            if (got > 0L) {
+                lastTaken = slot
+                liveSlots = handler.slots
+            }
             remaining -= got
         }
         if (cursor != null && lastTaken >= 0 && slots > 0) cursor.slot = (lastTaken + 1) % slots
