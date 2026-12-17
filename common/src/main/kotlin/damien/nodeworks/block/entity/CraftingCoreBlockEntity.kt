@@ -534,9 +534,10 @@ class CraftingCoreBlockEntity(
         return true
     }
 
-    /** Add a crafting result to [itemId]'s plain bucket, keeping [stack]'s components. */
-    fun addCraftedToBuffer(itemId: String, stack: net.minecraft.world.item.ItemStack, count: Long): Boolean {
-        if (!bufferState.insertCrafted(itemId, stack, count)) return false
+    fun addCraftedToBuffer(
+        itemId: String, stack: net.minecraft.world.item.ItemStack, count: Long, variantOutput: Boolean,
+    ): Boolean {
+        if (!bufferState.insertCrafted(itemId, stack, count, variantOutput)) return false
         setChanged()
         return true
     }

@@ -186,7 +186,7 @@ class TerminalScreen(
     private val ambiguousNetworkNames: Set<String>
     private val localApiNames: List<String>
     private val localApis: List<damien.nodeworks.block.entity.ProcessingStorageBlockEntity.ProcessingApiInfo>
-    private val craftableOutputs: List<String>
+    private val instructionOutputs: List<net.minecraft.world.item.ItemStack>
     private val scriptRunning: Boolean get() = menu.isRunning()
     private var cachedNetworkColor: Int? = null
     private var autoRun: Boolean = menu.isAutoRun()
@@ -571,8 +571,7 @@ class TerminalScreen(
         val scannedLocal = mutableListOf<String>()
         val scannedLocalApis =
             mutableListOf<damien.nodeworks.block.entity.ProcessingStorageBlockEntity.ProcessingApiInfo>()
-        val scannedProcessable = mutableListOf<String>()
-        val scannedCraftable = mutableListOf<String>()
+        val scannedCraftable = mutableListOf<net.minecraft.world.item.ItemStack>()
         // Cluster anchors so each multi-block storage's recipes get enumerated once
         // even when the BFS visits multiple members, [getAllProcessingApis] /
         // [getAllInstructionSets] each return the full cluster from any member.
@@ -662,7 +661,10 @@ class TerminalScreen(
                         is damien.nodeworks.block.entity.InstructionStorageBlockEntity -> {
                             if (instructionClustersSeen.add(entity.getClusterAnchor())) {
                                 for (info in entity.getAllInstructionSets()) {
-                                    if (info.outputItemId.isNotEmpty()) scannedCraftable.add(info.outputItemId)
+                                    val stack = damien.nodeworks.card.InstructionSet.plainStack(info.outputItemId)
+                                    if (stack.isEmpty) continue
+                                    stack.applyComponents(info.outputComponents)
+                                    scannedCraftable.add(stack)
                                 }
                             }
                         }
@@ -672,7 +674,6 @@ class TerminalScreen(
                                 for (api in entity.getAllProcessingApis()) {
                                     scannedLocal.add(api.name)
                                     scannedLocalApis.add(api)
-                                    scannedProcessable.addAll(api.outputItemIds)
                                 }
                             }
                         }
@@ -703,7 +704,6 @@ class TerminalScreen(
                                             for (api in broadcast.getAvailableApis()) {
                                                 scannedLocal.add(api.name)
                                                 scannedLocalApis.add(api)
-                                                scannedProcessable.addAll(api.outputItemIds)
                                             }
                                         }
                                     }
@@ -727,7 +727,6 @@ class TerminalScreen(
         for (api in menu.getRemoteApis()) {
             scannedLocal.add(api.name)
             scannedLocalApis.add(api)
-            scannedProcessable.addAll(api.outputItemIds)
         }
 
         // Assign auto-aliases. Routes through the shared
@@ -816,7 +815,7 @@ class TerminalScreen(
         userEntries = scannedUserEntries
         localApiNames = scannedLocal.distinct()
         localApis = scannedLocalApis
-        craftableOutputs = (scannedCraftable + scannedProcessable).distinct()
+        instructionOutputs = scannedCraftable
 
         // Literal names that appear ≥2 times across the network's named cards,
         // breakers and placers. Cards expose their literal name via
@@ -982,7 +981,7 @@ class TerminalScreen(
 
         autocomplete =
             AutocompletePopup(
-                font, cards, itemTags, variables, localApiNames, craftableOutputs, localApis,
+                font, cards, itemTags, variables, localApiNames, instructionOutputs, localApis,
                 itemIds, fluidIds, fluidTags, blockIds,
                 breakerAliases, placerAliases, userAliases,
             ) { scripts }

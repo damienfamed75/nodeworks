@@ -25,11 +25,8 @@ object CraftTreeBuilder {
         val resolvedBy: String,   // "local", "subnet", "storage", ""
         val inStorage: Int,       // how many are currently in network storage
         val children: List<CraftTreeNode>,
-        /** Concretized 9-slot recipe pattern for craft_template nodes when the
-         *  source [InstructionSet] had substitutions enabled and an ingredient
-         *  was swapped for an alternative the network actually has. Null means
-         *  "use the Instruction Set's stored recipe verbatim", which is also
-         *  the default for substitution-disabled patterns. */
+        /** The selected Instruction Set's nine slots after substitutions. Always present
+         *  for craft_template nodes, since different variants can share an output id. */
         val resolvedRecipe: List<String>? = null,
         /** For craft_template nodes whose grid keeps a slot with components: the nine
          *  slots as stacks, parallel to the recipe pattern, so the Execute op lays out
@@ -213,7 +210,7 @@ object CraftTreeBuilder {
             visited.remove(variantKey)
             return CraftTreeNode(
                 itemId, itemName, actualCount, "craft_template", alias, "", availableFromStorage, children,
-                resolvedRecipe = if (swapped) damien.nodeworks.card.InstructionSet.idsOf(concreteStacks) else null,
+                resolvedRecipe = if (swapped) damien.nodeworks.card.InstructionSet.idsOf(concreteStacks) else info.recipe,
                 resolvedStacks = if (anyComponents) concreteStacks else null,
                 componentsPatch = componentsPatch,
                 metadataAny = info.metadataAny,

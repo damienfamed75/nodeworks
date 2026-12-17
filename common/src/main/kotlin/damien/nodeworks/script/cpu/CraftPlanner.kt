@@ -1,6 +1,5 @@
 package damien.nodeworks.script.cpu
 
-import damien.nodeworks.network.NetworkSnapshot
 import damien.nodeworks.script.CraftTreeBuilder.CraftTreeNode
 
 /**
@@ -23,27 +22,7 @@ object CraftPlanner {
     data class PlanResult(val plan: CraftPlan?, val unresolvable: Boolean, val message: String?)
 
     /**
-     * Convenience overload that pulls Instruction Set recipe patterns out of a
-     * [NetworkSnapshot]. Live callers in production go through this entry point.
-     */
-    fun plan(
-        tree: CraftTreeNode,
-        snapshot: NetworkSnapshot,
-        omitDeliver: Boolean = false,
-        outputChannel: damien.nodeworks.network.ChannelFilter = damien.nodeworks.network.ChannelFilter.All,
-    ): PlanResult =
-        plan(tree, omitDeliver, outputChannel) { itemId ->
-            snapshot.findInstructionSet(itemId)?.instructionSet?.recipe
-        }
-
-    /**
-     * Plan a craft tree.
-     *
-     * [recipeLookup] resolves the 9-slot Instruction Set recipe pattern for a
-     * craft_template node's output item id. Returning null means "no recipe known
-     * for this item," which surfaces as an unresolvable plan. The hook is here
-     * (rather than baking [NetworkSnapshot] in) so the planner stays unit-testable
-     * without spinning up a Level or BlockEntity.
+     * Plan a craft tree using the grids selected when resolving its ingredients.
      *
      * When [omitDeliver] is true, the trailing [Operation.Deliver] is left out and
      * the root output op becomes the plan's terminal op. The caller is then on the
@@ -56,7 +35,6 @@ object CraftPlanner {
         tree: CraftTreeNode,
         omitDeliver: Boolean = false,
         outputChannel: damien.nodeworks.network.ChannelFilter = damien.nodeworks.network.ChannelFilter.All,
-        recipeLookup: (String) -> List<String>?,
     ): PlanResult {
         val ops = mutableListOf<Operation>()
         var nextId = 0
@@ -132,11 +110,9 @@ object CraftPlanner {
                 }
                 "craft_template" -> {
                     val inputDeps = node.children.mapNotNull { outputOpOf[IdentityKey(it)] }
-                    // Prefer the tree's pre-substituted recipe when the builder
-                    // already resolved tag-based ingredients to concrete items.
-                    // Otherwise fall back to the Instruction Set's stored
-                    // pattern via [recipeLookup].
-                    val recipe = node.resolvedRecipe ?: recipeLookup(node.itemId)
+                    // Looking up the output id again could select another tier's grid
+                    // and consume different ingredients from the ones we pulled.
+                    val recipe = node.resolvedRecipe
                         ?: return PlanResult(
                             null, true,
                             "Could not resolve recipe pattern for ${node.itemId}"
@@ -151,6 +127,7 @@ object CraftPlanner {
                         outputCount = node.count.toLong(),
                         executions = node.count.toLong(),
                         recipeStacks = node.resolvedStacks ?: emptyList(),
+                        variantOutput = !node.bufferKey.isPlain,
                         metadataAny = node.metadataAny,
                     )
                     op.outputNodeId = node.nodeId
@@ -197,6 +174,7 @@ object CraftPlanner {
         return PlanResult(
             plan = CraftPlan(
                 rootItemId = tree.itemId,
+                rootItemName = tree.itemName,
                 rootCount = tree.count.toLong(),
                 ops = ordered,
                 terminalOpIds = setOf(terminalOpId),

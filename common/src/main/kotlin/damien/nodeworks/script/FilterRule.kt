@@ -135,6 +135,10 @@ sealed class FilterRule {
             return Item(filter, componentsPatch = null)
         }
 
+        /** Craft calls accept a concrete variant or a plain identifier (including aliases). */
+        fun craftTarget(raw: String, registries: HolderLookup.Provider): Item =
+            parse(raw, registries) as? Item ?: Item(raw)
+
         /** Parse via vanilla [ItemParser] when the filter carries `[components]`. */
         private fun parseItemArg(filter: String, registries: HolderLookup.Provider): FilterRule {
             val parser = ItemParser(registries)

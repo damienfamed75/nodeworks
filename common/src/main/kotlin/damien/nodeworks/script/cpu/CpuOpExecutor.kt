@@ -535,6 +535,16 @@ class CpuOpExecutor(private val cpu: CraftingCoreBlockEntity) : CraftScheduler.O
     // Execute, vanilla-style 3x3 crafting inside the buffer
     // =====================================================================
 
+    /** Include the component selector when two tiers share a registry id. A mod's
+     *  display or codec failure must never interfere with returning ingredients. */
+    private fun describeStack(stack: ItemStack, lvl: ServerLevel): String {
+        val id = BuiltInRegistries.ITEM.getKey(stack.item).toString()
+        val name = runCatching { stack.hoverName.string }.getOrDefault(id)
+        val selector = runCatching { damien.nodeworks.script.FilterRule.format(stack, lvl.registryAccess()) }
+            .getOrDefault(id)
+        return "${name.take(96)} (${selector.take(256)})"
+    }
+
     private fun executeExecute(
         op: Operation.Execute,
         lvl: ServerLevel
@@ -612,14 +622,15 @@ class CpuOpExecutor(private val cpu: CraftingCoreBlockEntity) : CraftScheduler.O
                 val standby = arrayOfNulls<ItemStack>(op.recipe.size)
                 inHand = taken
                 inStandby = standby
-                fun underflow(ing: damien.nodeworks.script.BufferKey.Key): CraftScheduler.OpResult {
-                    val had = taken.count { it != null && BuiltInRegistries.ITEM.getKey(it.item).toString() == ing.itemId }
+                fun underflow(slot: Int, ing: damien.nodeworks.script.BufferKey.Key): CraftScheduler.OpResult {
+                    val had = taken.indices.count { slotKeys[it] == ing && taken[it] != null }
                     inHand = null
                     inStandby = null
                     for (s in taken) if (s != null) keepLeftover(s)
                     for (s in standby) if (s != null) keepLeftover(s)
                     return CraftScheduler.OpResult.Failed(
-                        "Execute iteration underflow: ${ing.itemId} x${ingredientCounts[ing]} (had $had)"
+                        "Missing ingredient while crafting ${describeStack(expected, lvl)}. " +
+                            "Needed ${ingredientCounts[ing]} × ${describeStack(items[slot], lvl)}, had $had"
                     )
                 }
                 for ((slot, ing) in slotKeys.withIndex()) {
@@ -635,7 +646,7 @@ class CpuOpExecutor(private val cpu: CraftingCoreBlockEntity) : CraftScheduler.O
                         continue
                     }
                     val (stack, fresh) = takeIngredient(ing, allowWorn = true, anyData = anyDataFor(ing.itemId))
-                        ?: return underflow(ing)
+                        ?: return underflow(slot, ing)
                     taken[slot] = stack
                     worn[slot] = !fresh
                 }
@@ -648,7 +659,7 @@ class CpuOpExecutor(private val cpu: CraftingCoreBlockEntity) : CraftScheduler.O
                         taken[slot] = null
                         taken[slot] = standby[slot]?.also { standby[slot] = null }
                             ?: takeIngredient(ing, allowWorn = false)?.first
-                            ?: return underflow(ing)
+                            ?: return underflow(slot, ing)
                     }
                 }
                 for (i in standby.indices) {
@@ -679,11 +690,11 @@ class CpuOpExecutor(private val cpu: CraftingCoreBlockEntity) : CraftScheduler.O
                     )
                 }
                 val output = actual.copyWithCount(expected.getCount())
-                // A result the recipe gave its own data lands in that variant's bucket, a
-                // result like the planned one keeps the recipe's components in the plain bucket.
-                val landed = if (carriesData && !ItemStack.isSameItemSameComponents(actual, expected))
-                    cpu.addToBuffer(output, output.getCount().toLong())
-                else cpu.addCraftedToBuffer(expectedItemId, output, output.getCount().toLong())
+                // A variant requested by the next step must land under the same key as
+                // a storage pull, even if its own ingredients were all plain. A plain
+                // request still uses the plain bucket unless the inputs changed the result.
+                val changed = carriesData && !ItemStack.isSameItemSameComponents(actual, expected)
+                val landed = cpu.addCraftedToBuffer(expectedItemId, output, output.count.toLong(), op.variantOutput || changed)
                 inHand = null
                 if (!landed) {
                     for (s in taken) if (s != null) keepLeftover(s)
@@ -1963,7 +1974,9 @@ class CpuOpExecutor(private val cpu: CraftingCoreBlockEntity) : CraftScheduler.O
 
     override fun onPlanFailed(plan: CraftPlan, reason: String) {
         HandlerReservations.releaseAll(owner)
-        logger.warn("CPU at {}: plan for {} failed: {}", cpu.blockPos, plan.rootItemId, reason)
+        val root = if (plan.rootItemName == plan.rootItemId) plan.rootItemId
+            else "${plan.rootItemName} (${plan.rootItemId})"
+        logger.warn("CPU at {}: plan for {} failed: {}", cpu.blockPos, root, reason)
         val planOpIds = plan.ops.map { it.id }.toSet()
         processState.keys.retainAll { it !in planOpIds }
         processBatchProgress.keys.retainAll { it !in planOpIds }
@@ -1976,8 +1989,7 @@ class CpuOpExecutor(private val cpu: CraftingCoreBlockEntity) : CraftScheduler.O
         // Store the reason on the CPU BE so the GUI can surface it. Cancellation by the
         // player isn't really a failure to debug, skip those.
         if (!reason.startsWith("Cancelled")) {
-            val itemName = plan.rootItemId.substringAfter(':').replace('_', ' ')
-            cpu.lastFailureReason = "$itemName × ${plan.rootCount}: $reason"
+            cpu.lastFailureReason = "${plan.rootItemName} × ${plan.rootCount}: $reason"
         }
         // Chat-notify the submitter if known and still online.
         val lvl = cpu.level
@@ -1987,7 +1999,7 @@ class CpuOpExecutor(private val cpu: CraftingCoreBlockEntity) : CraftScheduler.O
             val networkLabel = formatNetworkLabel(lvl)
             player?.sendSystemMessage(
                 net.minecraft.network.chat.Component.literal(
-                    "[Crafting CPU $networkLabel] ${plan.rootItemId} × ${plan.rootCount} failed: $reason"
+                    "[Crafting CPU $networkLabel] $root × ${plan.rootCount} failed: $reason"
                 ).withStyle(net.minecraft.ChatFormatting.RED)
             )
         }

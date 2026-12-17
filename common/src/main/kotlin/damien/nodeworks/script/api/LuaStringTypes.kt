@@ -38,7 +38,7 @@ val ItemId: LuaType.StringDomain = LuaType.StringDomain(
  *  Crafting CPU can actually produce. */
 val Craftable: LuaType.StringDomain = LuaType.StringDomain(
     name = "Craftable",
-    description = "An item id the Crafting CPU can plan a recipe for. Subset of [ItemId] limited to outputs the network knows how to make.",
+    description = "A craftable item id, optionally followed by [components] to select a specific output variant.",
     sourceKey = "craftable",
 )
 

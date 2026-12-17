@@ -1,5 +1,6 @@
 package damien.nodeworks.script.cpu
 
+import damien.nodeworks.script.BufferKey
 import damien.nodeworks.script.CraftTreeBuilder
 import damien.nodeworks.script.CraftTreeBuilder.CraftTreeNode
 import org.junit.jupiter.api.Assertions.assertEquals
@@ -10,7 +11,7 @@ import org.junit.jupiter.api.Test
 
 /**
  * Tests for [CraftPlanner.plan]. The planner is a pure function over a
- * [CraftTreeNode] tree plus a recipe-pattern lookup, so every scenario here is
+ * [CraftTreeNode] tree, so every scenario here is
  * constructed in-memory without touching a Level, BlockEntity, or NetworkSnapshot.
  */
 class CraftPlannerTest {
@@ -34,7 +35,9 @@ class CraftPlannerTest {
         count: Int = 1,
         templateName: String = itemId.substringAfter(':'),
         children: List<CraftTreeNode> = emptyList(),
+        recipe: List<String>? = List(9) { "" },
     ): CraftTreeNode = CraftTreeNode(
+        resolvedRecipe = recipe,
         itemId = itemId,
         itemName = itemId.substringAfter(':'),
         count = count,
@@ -77,22 +80,12 @@ class CraftPlannerTest {
         return node
     }
 
-    /** Recipe-lookup that returns null for everything (no instruction sets known). */
-    private val noRecipes: (String) -> List<String>? = { null }
-
-    /** Recipe-lookup backed by a static map. */
-    private fun recipesOf(vararg entries: Pair<String, List<String>>): (String) -> List<String>? {
-        val map = entries.toMap()
-        return { map[it] }
-    }
-
     /** Plan helper that asserts the planner returned a non-null plan. */
     private fun planOk(
         tree: CraftTreeNode,
         omitDeliver: Boolean = false,
-        recipes: (String) -> List<String>? = noRecipes,
     ): CraftPlan {
-        val result = CraftPlanner.plan(tree, omitDeliver = omitDeliver, recipeLookup = recipes)
+        val result = CraftPlanner.plan(tree, omitDeliver = omitDeliver)
         assertFalse(result.unresolvable, "expected a successful plan, got: ${result.message}")
         return result.plan ?: error("planner returned a null plan with no error message")
     }
@@ -128,9 +121,9 @@ class CraftPlannerTest {
             "", "minecraft:stick", "",
             "", "minecraft:stick", "",
         )
-        val tree = assign(craft("minecraft:iron_pickaxe", count = 1, templateName = "iron_pickaxe"))
+        val tree = assign(craft("minecraft:iron_pickaxe", count = 1, templateName = "iron_pickaxe", recipe = recipe))
 
-        val plan = planOk(tree, recipes = recipesOf("minecraft:iron_pickaxe" to recipe))
+        val plan = planOk(tree)
         val execute = plan.ops[0] as Operation.Execute
         assertEquals(recipe, execute.recipe)
         assertEquals("minecraft:iron_pickaxe", execute.outputItemId)
@@ -151,7 +144,7 @@ class CraftPlannerTest {
 
     @Test
     fun missingNodeFailsPlanWithMessage() {
-        val result = CraftPlanner.plan(assign(missing("minecraft:diamond")), omitDeliver = false, recipeLookup = noRecipes)
+        val result = CraftPlanner.plan(assign(missing("minecraft:diamond")), omitDeliver = false)
         assertTrue(result.unresolvable)
         assertNull(result.plan)
         val message = requireNotNull(result.message) { "expected an error message" }
@@ -161,8 +154,8 @@ class CraftPlannerTest {
 
     @Test
     fun craftTemplateWithNoMatchingRecipeIsUnresolvable() {
-        val tree = assign(craft("minecraft:iron_pickaxe", templateName = "iron_pickaxe"))
-        val result = CraftPlanner.plan(tree, omitDeliver = false, recipeLookup = noRecipes)
+        val tree = assign(craft("minecraft:iron_pickaxe", templateName = "iron_pickaxe", recipe = null))
+        val result = CraftPlanner.plan(tree, omitDeliver = false)
         assertTrue(result.unresolvable)
         val message = requireNotNull(result.message) { "expected an error message" }
         assertTrue(message.contains("recipe pattern"))
@@ -181,7 +174,7 @@ class CraftPlannerTest {
                 ),
             )
         )
-        val plan = planOk(tree, recipes = recipesOf("minecraft:iron_pickaxe" to List(9) { "" }))
+        val plan = planOk(tree)
 
         // Two Pulls + one Execute + one Deliver.
         assertEquals(4, plan.ops.size)
@@ -232,13 +225,7 @@ class CraftPlannerTest {
                 ),
             )
         )
-        val plan = planOk(
-            tree,
-            recipes = recipesOf(
-                "minecraft:iron_pickaxe" to List(9) { "" },
-                "minecraft:stick" to List(9) { "" },
-            ),
-        )
+        val plan = planOk(tree)
 
         val pulls = plan.ops.filterIsInstance<Operation.Pull>()
         val executes = plan.ops.filterIsInstance<Operation.Execute>()
@@ -267,7 +254,7 @@ class CraftPlannerTest {
                 ),
             )
         )
-        val plan = planOk(tree, recipes = recipesOf("minecraft:torch" to List(9) { "" }))
+        val plan = planOk(tree)
 
         val pulls = plan.ops.filterIsInstance<Operation.Pull>()
         assertEquals(2, pulls.size, "each tree leaf should map to its own Pull op")
@@ -299,7 +286,6 @@ class CraftPlannerTest {
         val plan = planOk(
             tree,
             omitDeliver = true,
-            recipes = recipesOf("minecraft:iron_pickaxe" to List(9) { "" }),
         )
 
         assertTrue(plan.ops.none { it is Operation.Deliver })
@@ -317,7 +303,7 @@ class CraftPlannerTest {
             children = listOf(ironLeaf),
         )
         assign(root)
-        val plan = planOk(root, recipes = recipesOf("minecraft:iron_pickaxe" to List(9) { "" }))
+        val plan = planOk(root)
 
         val pull = plan.ops.filterIsInstance<Operation.Pull>().single()
         val execute = plan.ops.filterIsInstance<Operation.Execute>().single()
@@ -338,7 +324,7 @@ class CraftPlannerTest {
                 ),
             )
         )
-        val plan = planOk(tree, recipes = recipesOf("minecraft:iron_pickaxe" to List(9) { "" }))
+        val plan = planOk(tree)
         val ids = plan.ops.map { it.id }.sorted()
         assertEquals(List(plan.ops.size) { it }, ids)
     }
@@ -353,16 +339,37 @@ class CraftPlannerTest {
     }
 
     @Test
-    fun recipeLookupIsConsultedOnceWhenItHits() {
-        // Verify the lookup is the only source of recipe patterns and that the
-        // planner doesn't fabricate one when the lookup says "no."
-        val asks = mutableListOf<String>()
-        val tree = assign(craft("modded:special", templateName = "special"))
-        CraftPlanner.plan(tree, omitDeliver = false) { itemId ->
-            asks += itemId
-            null
+    fun sharedOutputIdKeepsEachThrusterGridPairedWithItsPulls() {
+        val thruster = "ironjetpacks:thruster"
+        fun tier(metal: String): CraftTreeNode {
+            val ingot = "ftbmaterials:${metal}_ingot"
+            return craft(thruster, children = listOf(storage(ingot, 2)),
+                recipe = listOf(ingot, "", ingot) + List(6) { "" })
         }
-        assertEquals(listOf("modded:special"), asks)
+        val tree = assign(process("test:assembly", templateName = "assembly",
+            children = listOf(tier("bronze"), tier("platinum"))))
+        val plan = planOk(tree)
+        val steps = plan.ops.filterIsInstance<Operation.Execute>()
+        assertEquals(2, steps.size)
+        for (step in steps) {
+            assertEquals(thruster, step.outputItemId)
+            val pull = plan.op(step.dependsOn.single()) as Operation.Pull
+            assertEquals(listOf(pull.itemId, pull.itemId), step.recipe.filter { it.isNotEmpty() })
+        }
+    }
+
+    @Test
+    fun cellCraftedFromPlainInputsKeepsItsVariantForTheNextStep() {
+        val cell = craft("ironjetpacks:cell", children = listOf(storage("minecraft:redstone"))).copy(
+            bufferKey = BufferKey.Key("ironjetpacks:cell", "bronze"),
+        )
+        val root = craft("ironjetpacks:jetpack", children = listOf(cell)).copy(itemName = "Bronze Jetpack")
+        val plan = planOk(assign(root))
+        val (makeCell, makeJetpack) = plan.ops.filterIsInstance<Operation.Execute>()
+        assertTrue(makeCell.variantOutput)
+        assertFalse(makeJetpack.variantOutput)
+        assertEquals(listOf(makeCell.id), makeJetpack.dependsOn)
+        assertEquals("Bronze Jetpack", plan.rootItemName)
     }
 
     // ---- E. iterative depth -----------------------------------------------
@@ -377,10 +384,7 @@ class CraftPlannerTest {
             node = craft("minecraft:wrap_$i", templateName = "wrap_$i", children = listOf(node))
         }
         assign(node)
-        val recipes = recipesOf(
-            *(0 until 200).map { "minecraft:wrap_$it" to List(9) { "" } }.toTypedArray()
-        )
-        val plan = planOk(node, recipes = recipes)
+        val plan = planOk(node)
         // 1 Pull + 200 Executes + 1 Deliver
         assertEquals(202, plan.ops.size)
     }

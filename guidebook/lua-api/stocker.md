@@ -44,6 +44,11 @@ stocker:from(network):filter("$item:arrow"):to("dispenser"):keep(64):start()
 ```
 </LuaCode>
 
+For `:ensure` and `:craft`, select a variant from autocomplete when several
+outputs share an item id. The editor inserts the components in brackets after
+the id. The stocker counts, moves and crafts that variant. A bare id counts
+all variants toward the target.
+
 ### ensure
 
 <LuaCode>

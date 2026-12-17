@@ -2110,16 +2110,9 @@ class ScriptEngine(
                 val rawIdentifier = args.checkjstring(2)
                 val count = if (args.narg() >= 3 && !args.arg(3).isnil()) args.checkint(3) else 1
 
-                // Parse so `network:craft("minecraft:potion[minecraft:potion_contents={...}]")`
-                // resolves to (itemId, componentsPatch) and the planner can target
-                // the specific variant. Plain ids pass through unchanged.
-                val registries = level.registryAccess()
-                val parsedRule = FilterRule.parse(rawIdentifier, registries)
-                val (identifier, requestedPatch) = when (parsedRule) {
-                    is FilterRule.Item -> parsedRule.itemId to (parsedRule.componentsPatch
-                        ?: net.minecraft.core.component.DataComponentPatch.EMPTY)
-                    else -> rawIdentifier to net.minecraft.core.component.DataComponentPatch.EMPTY
-                }
+                val target = FilterRule.craftTarget(rawIdentifier, level.registryAccess())
+                val identifier = target.itemId
+                val requestedPatch = target.componentsPatch ?: net.minecraft.core.component.DataComponentPatch.EMPTY
 
                 CraftingHelper.currentPendingJob = null
                 // omitDeliver = true: the CPU plan stops at the root output, leaving
@@ -2155,7 +2148,9 @@ class ScriptEngine(
                 val craftResult: CraftingHelper.CraftResult? = if (planFailed) null else result ?: run {
                     val id = net.minecraft.resources.Identifier.tryParse(identifier)
                     val item = if (id != null) net.minecraft.core.registries.BuiltInRegistries.ITEM.getValue(id) else null
-                    val name = if (item != null) net.minecraft.world.item.ItemStack(item).hoverName.string else identifier
+                    val name = if (item != null) net.minecraft.world.item.ItemStack(item).apply {
+                        applyComponents(requestedPatch)
+                    }.hoverName.string else identifier
                     CraftingHelper.CraftResult(identifier, name, count,
                         cpu = snapshot().cpus.firstOrNull()?.let { level.getBlockEntity(it.pos) as? damien.nodeworks.block.entity.CraftingCoreBlockEntity },
                         level = level, snapshot = snapshot(), cache = inventoryCache)

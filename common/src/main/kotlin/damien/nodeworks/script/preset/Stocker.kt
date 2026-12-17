@@ -5,6 +5,7 @@ import damien.nodeworks.platform.ItemStorageHandle
 import damien.nodeworks.platform.PlatformServices
 import damien.nodeworks.script.CardHandle
 import damien.nodeworks.script.CraftingHelper
+import damien.nodeworks.script.FilterRule
 import damien.nodeworks.script.NetworkStorageHelper
 import damien.nodeworks.script.ScriptEngine
 import org.luaj.vm2.LuaError
@@ -48,7 +49,7 @@ object Stocker {
                     engine,
                     sources = listOf(CardRef.Pool),
                     mode = StockerMode.POOL_OR_CRAFT,
-                    craftItemId = id
+                    craftTarget = FilterRule.craftTarget(id, engine.level.registryAccess()),
                 ).apply { rules.setAllow(listOf(id)); seededFilter = true } // ensure uses the concrete item id as the filter so target counts match
                 engine.registerPreset(b)
                 return b.toLuaTable()
@@ -62,7 +63,7 @@ object Stocker {
                     engine,
                     sources = emptyList(),
                     mode = StockerMode.CRAFT_ONLY,
-                    craftItemId = id
+                    craftTarget = FilterRule.craftTarget(id, engine.level.registryAccess()),
                 ).apply { rules.setAllow(listOf(id)); seededFilter = true }
                 engine.registerPreset(b)
                 return b.toLuaTable()
@@ -91,7 +92,7 @@ class StockerBuilder(
     engine: ScriptEngine,
     internal val sources: List<CardRef>,
     internal val mode: StockerMode,
-    internal val craftItemId: String? = null,
+    internal val craftTarget: FilterRule.Item? = null,
 ) : PresetBuilder<StockerBuilder>(engine) {
 
     /** Match pattern for items against the target. Defaults to `"*"` (match anything,
@@ -178,7 +179,7 @@ class StockerBuilder(
         if (keepAmount < 0) {
             throw LuaError("stocker: :keep(n) required before :start()")
         }
-        if ((mode == StockerMode.POOL_OR_CRAFT || mode == StockerMode.CRAFT_ONLY) && craftItemId == null) {
+        if ((mode == StockerMode.POOL_OR_CRAFT || mode == StockerMode.CRAFT_ONLY) && craftTarget == null) {
             throw LuaError("stocker: craft modes require a concrete item id")
         }
     }
@@ -391,13 +392,14 @@ class StockerBuilder(
      *  reassesses current stock and queues another batch if one is still needed. */
     private fun issueCraft(need: Int) {
         val snapshot = lastSnapshotSeen ?: return
-        val itemId = craftItemId ?: return
+        val output = craftTarget ?: return
         val batch = if (batchSize > 0) batchSize else need
         if (batch <= 0) return
 
         CraftingHelper.currentPendingJob = null
         val result = CraftingHelper.craft(
-            itemId, batch, engine.level, snapshot,
+            output.itemId, batch, engine.level, snapshot,
+            componentsPatch = output.componentsPatch ?: net.minecraft.core.component.DataComponentPatch.EMPTY,
             cache = engine.inventoryCache,
             processingHandlers = engine.processingHandlers.takeIf { it.isNotEmpty() },
             callerScheduler = engine.scheduler,

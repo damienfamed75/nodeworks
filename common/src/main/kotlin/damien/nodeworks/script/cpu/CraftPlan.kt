@@ -31,6 +31,8 @@ data class CraftPlan(
      *  null for players and scripts. Saved with the plan, so a block can find its job on
      *  the CPU again after a reload instead of trusting a handle it no longer has. */
     val requester: net.minecraft.core.BlockPos? = null,
+    /** Display name including the requested tier, also available after a reload. */
+    val rootItemName: String = rootItemId,
 ) {
     /** O(1) lookup by op id. Built once. */
     private val byId: Map<Int, Operation> = ops.associateBy { it.id }
@@ -39,6 +41,7 @@ data class CraftPlan(
 
     fun saveToNBT(tag: CompoundTag, registries: net.minecraft.core.HolderLookup.Provider) {
         tag.putString("rootItemId", rootItemId)
+        tag.putString("rootItemName", rootItemName)
         tag.putLong("rootCount", rootCount)
         val opsTag = ListTag()
         for (op in ops) {
@@ -74,7 +77,8 @@ data class CraftPlan(
             }
             val omitDeliver = tag.getBooleanOr("omitDeliver", false)
             val requester = tag.getLong("requester").orElse(null)?.let { net.minecraft.core.BlockPos.of(it) }
-            return CraftPlan(rootItemId, rootCount, ops, terms, submitter, omitDeliver, requester)
+            val rootItemName = tag.getStringOr("rootItemName", rootItemId)
+            return CraftPlan(rootItemId, rootCount, ops, terms, submitter, omitDeliver, requester, rootItemName)
         }
     }
 }

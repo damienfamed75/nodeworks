@@ -25,7 +25,7 @@ class AutocompletePopup(
     private val itemTags: List<String> = emptyList(),
     private val variables: List<Pair<String, Int>> = emptyList(),
     private val localApiNames: List<String> = emptyList(),
-    private val craftableOutputs: List<String> = emptyList(),
+    private val instructionOutputs: List<net.minecraft.world.item.ItemStack> = emptyList(),
     private val localApis: List<damien.nodeworks.block.entity.ProcessingStorageBlockEntity.ProcessingApiInfo> = emptyList(),
     private val itemIds: List<String> = emptyList(),
     private val fluidIds: List<String> = emptyList(),
@@ -2576,72 +2576,32 @@ class AutocompletePopup(
             .keySet().map { it.toString() }.sorted()
     }
 
-    /** Suggestions for the `network:craft` string arg, combining plain
-     *  craftable itemIds with the canonical `id[components]` form for each
-     *  variant-bearing output across all local recipes. Each suggestion
-     *  carries an [itemIconStack] so the popup renders the actual visual
-     *  (Potion of Strength, etc.) alongside its display name.
-     *
-     *  Inserted text is escaped for the Lua string-literal context that
-     *  `network:craft("...")` runs in: inner `"` characters in the SNBT
-     *  payload become `\"` so the surrounding quotes still bound the
-     *  literal correctly. Lua unescapes back to canonical form before
-     *  ItemParser sees it. */
-    private fun craftableSuggestions(partial: String): List<Suggestion> {
-        // Split api outputs into plain (no components patch) and variant
-        // buckets so we can skip plain `craftableOutputs` entries whose only
-        // recipes are variant-bearing (e.g. `minecraft:potion` showing as
-        // an Uncraftable Potion suggestion when only strength /
-        // fire-resistance recipes produce potions on this network).
-        val plainItemIdsFromApis = mutableSetOf<String>()
-        val variantItemIdsFromApis = mutableSetOf<String>()
-        for (api in localApis) {
-            for (ingr in api.outputs) {
-                if (ingr.optional) continue
-                if (ingr.stack.componentsPatch.size() > 0) variantItemIdsFromApis.add(ingr.itemId)
-                else plainItemIdsFromApis.add(ingr.itemId)
+    /** Display and insert the same output variant for network and stocker calls.
+     *  Only older remote recipes lack stacks and need reconstruction from ids. */
+    private val craftableStacks by lazy {
+        buildList {
+            addAll(instructionOutputs)
+            for (api in localApis) {
+                if (api.outputs.isEmpty()) {
+                    for (id in api.outputItemIds) add(damien.nodeworks.card.InstructionSet.plainStack(id))
+                } else {
+                    for (output in api.outputs) if (!output.optional) add(output.stack)
+                }
             }
-        }
-
-        val plain = craftableOutputs.mapNotNull { itemId ->
-            if (itemId in variantItemIdsFromApis && itemId !in plainItemIdsFromApis) return@mapNotNull null
-            val ident = net.minecraft.resources.Identifier.tryParse(itemId) ?: return@mapNotNull null
-            val item = net.minecraft.core.registries.BuiltInRegistries.ITEM.getValue(ident) ?: return@mapNotNull null
-            val stack = net.minecraft.world.item.ItemStack(item)
-            Suggestion(
-                insertText = itemId,
-                displayText = stack.hoverName.string,
-                kind = Kind.STRING,
-                itemIconStack = stack,
-            )
-        }
-        val variants = craftableVariantStacks.map { stack ->
-            val registries = net.minecraft.client.Minecraft.getInstance().level?.registryAccess()
-            val canonical = if (registries != null) damien.nodeworks.script.FilterRule.format(stack, registries) else ""
-            Suggestion(
-                insertText = canonical.replace("\"", "\\\""),
-                displayText = stack.hoverName.string,
-                kind = Kind.STRING,
-                itemIconStack = stack,
-            )
-        }
-        return FuzzyMatch.filter(partial, plain + variants)
+        }.filterNot { it.isEmpty }.distinctBy { damien.nodeworks.script.BufferKey.of(it) }
     }
 
-    /** Component-bearing output stacks from every local recipe, deduped on
-     *  the (itemId, componentsHash) bucket key so the same variant doesn't
-     *  appear in the popup more than once when several recipes produce it. */
-    private val craftableVariantStacks: List<net.minecraft.world.item.ItemStack> by lazy {
-        val seen = mutableSetOf<damien.nodeworks.script.BufferKey.Key>()
-        val out = mutableListOf<net.minecraft.world.item.ItemStack>()
-        for (api in localApis) {
-            for (ingr in api.outputs) {
-                if (ingr.optional || ingr.stack.componentsPatch.size() == 0) continue
-                val key = ingr.bufferKey()
-                if (seen.add(key)) out.add(ingr.stack.copy())
-            }
-        }
-        out
+    private fun craftableSuggestions(partial: String): List<Suggestion> {
+        val registries = net.minecraft.client.Minecraft.getInstance().level?.registryAccess() ?: return emptyList()
+        return FuzzyMatch.filter(partial, craftableStacks.map { stack ->
+            val canonical = damien.nodeworks.script.FilterRule.format(stack, registries)
+            Suggestion(
+                insertText = canonical.replace("\\", "\\\\").replace("\"", "\\\"").replace("'", "\\'"),
+                displayText = stack.hoverName.string,
+                kind = Kind.STRING,
+                itemIconStack = stack,
+            )
+        })
     }
 
     private fun suggestResourceFilter(partial: String): List<Suggestion> {

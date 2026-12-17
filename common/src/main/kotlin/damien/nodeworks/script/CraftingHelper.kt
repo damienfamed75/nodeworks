@@ -6,10 +6,7 @@ import damien.nodeworks.script.cpu.CpuFeasibility
 import damien.nodeworks.script.cpu.CraftPlan
 import damien.nodeworks.script.cpu.CraftPlanner
 import net.minecraft.core.BlockPos
-import net.minecraft.core.registries.BuiltInRegistries
-import net.minecraft.resources.Identifier
 import net.minecraft.server.level.ServerLevel
-import net.minecraft.world.item.ItemStack
 import org.luaj.vm2.LuaFunction
 import org.slf4j.LoggerFactory
 
@@ -237,7 +234,7 @@ object CraftingHelper {
         }
 
         // 3. Plan the craft against the selected CPU.
-        val planResult = CraftPlanner.plan(tree, snapshot, omitDeliver = omitDeliver, outputChannel = outputChannel)
+        val planResult = CraftPlanner.plan(tree, omitDeliver = omitDeliver, outputChannel = outputChannel)
         val plan = planResult.plan ?: run {
             lastFailReason = planResult.message ?: "Could not plan craft"
             return null
@@ -259,10 +256,9 @@ object CraftingHelper {
         currentPendingJob = pending
         currentPlan = planWithSubmitter
 
-        val outputName = resolveItemName(identifier)
         return CraftResult(
             outputItemId = identifier,
-            outputName = outputName,
+            outputName = tree.itemName,
             count = tree.count,
             cpu = cpu,
             level = level,
@@ -327,15 +323,5 @@ object CraftingHelper {
             else -> "No Crafting CPU on the network has enough buffer capacity."
         }
         return null
-    }
-
-    // =====================================================================
-    // Helpers
-    // =====================================================================
-
-    private fun resolveItemName(itemId: String): String {
-        val id = Identifier.tryParse(itemId) ?: return itemId
-        val item = BuiltInRegistries.ITEM.getValue(id) ?: return itemId
-        return ItemStack(item).hoverName.string
     }
 }

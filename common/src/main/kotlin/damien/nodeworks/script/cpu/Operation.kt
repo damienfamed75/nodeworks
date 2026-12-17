@@ -118,6 +118,9 @@ sealed class Operation {
         /** "Metadata: Any": each ingredient may be any copy of its item, data and all,
          *  and the result keeps whatever data the recipe gives it. */
         val metadataAny: Boolean = false,
+        /** The consumer requested a specific variant. Keep the crafted stack under
+         *  its own component key, just like a copy pulled from storage. */
+        val variantOutput: Boolean = false,
     ) : Operation() {
         override val baseCost: Int get() = CpuRules.EXECUTE_BASE_COST
     }
@@ -199,6 +202,7 @@ sealed class Operation {
                 tag.putString("out", outputItemId)
                 tag.putLong("outCount", outputCount)
                 tag.putLong("executions", executions)
+                if (variantOutput) tag.putBoolean("variantOutput", true)
                 if (metadataAny) tag.putBoolean("metaAny", true)
                 if (recipeStacks.any { !it.isEmpty && it.componentsPatch.size() > 0 }) {
                     val ops = net.minecraft.resources.RegistryOps.create(net.minecraft.nbt.NbtOps.INSTANCE, registries)
@@ -280,6 +284,7 @@ sealed class Operation {
                         tag.getLongOr("executions", 0L),
                         readRecipeStacks(tag, registries, recipe.size),
                         tag.getBooleanOr("metaAny", false),
+                        tag.getBooleanOr("variantOutput", false),
                     )
                 }
                 "deliver" -> Deliver(

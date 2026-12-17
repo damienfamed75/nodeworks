@@ -151,10 +151,10 @@ class BufferState {
         return true
     }
 
-    /** Insert a crafting result into [itemId]'s plain bucket with [template] as its
-     *  template. Crafting ops address outputs by item id, the template keeps what the
-     *  recipe produced. */
-    fun insertCrafted(itemId: String, template: ItemStack, amount: Long): Boolean {
+    /** A component-specific request uses the same key as a storage pull. Plain
+     *  recipes may still produce incidental components, kept on the template. */
+    fun insertCrafted(itemId: String, template: ItemStack, amount: Long, variantOutput: Boolean): Boolean {
+        if (variantOutput) return insert(template, amount)
         if (amount <= 0) return true
         val key = BufferKey.Key(itemId, "")
         if (!canAccept(key, amount)) return false
