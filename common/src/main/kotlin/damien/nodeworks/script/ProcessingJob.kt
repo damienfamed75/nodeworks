@@ -83,6 +83,24 @@ class ProcessingJob(
     /** When the pending poll times out. */
     private var deadlineTick: Long = Long.MAX_VALUE
 
+    /** The tick the clocks last stood still for an unformed CPU. */
+    private var heldAtTick: Long = Long.MIN_VALUE
+
+    /** The recipe's timeout, set when a poll is registered. */
+    private var timeoutTicks: Long = 0L
+
+    /** A job that keeps handing over outputs is not stuck: each output it takes starts its
+     *  timeout over, so the timeout means ticks without any output. A call that spread many
+     *  batches over a machine bank, or sent them all to one machine, is then not cut off
+     *  while it is still producing. */
+    private fun refreshDeadline() {
+        if (isStale || deadlineTick == Long.MAX_VALUE || timeoutTicks <= 0L) return
+        val at = scheduler.currentTick + timeoutTicks
+        if (at <= deadlineTick) return
+        deadlineTick = at
+        for (pull in pulls) if (pull.timeoutAt != Long.MAX_VALUE) pull.timeoutAt = at
+    }
+
     /** Pulls registered during the most recent handler invocation. The CPU reads this
      *  to cancel them if the handler failed to move its inputs (see
      *  [damien.nodeworks.script.cpu.CpuOpExecutor.executeProcess] retry path). */
@@ -239,6 +257,10 @@ class ProcessingJob(
             return true
         }
         if (cpu.isFormed) return false
+        // Each pull polls every tick, so the clocks stand still once per tick, not once per pull.
+        val now = scheduler.currentTick
+        if (heldAtTick == now) return true
+        heldAtTick = now
         if (deadlineTick != Long.MAX_VALUE) deadlineTick++
         for (pull in pulls) if (pull.timeoutAt != Long.MAX_VALUE) pull.timeoutAt++
         return true
@@ -342,6 +364,7 @@ class ProcessingJob(
             ?: return routeOptional(stack)
         state.amount -= n
         progressUnsaved = true
+        refreshDeadline()
         if (!isStale) {
             holdInBuffer(stack, n, networkFull = false)
             return
@@ -362,6 +385,7 @@ class ProcessingJob(
         stateFor(optional, BufferKey.Key(stack.itemIdString(), BufferKey.componentsHash(stack)))?.let {
             it.amount -= n
             progressUnsaved = true
+            refreshDeadline()
         }
         routeOptional(stack)
     }
@@ -430,7 +454,7 @@ class ProcessingJob(
     /** Put a poll for this job on the scheduler: it finishes the job once the collectors
      *  have handed over every guaranteed output, or times out. */
     private fun registerPoll(label: String, machines: Set<net.minecraft.core.GlobalPos>): SchedulerImpl.PendingJob {
-        val timeoutTicks = if (api.timeout > 0) api.timeout.toLong() else 6000L
+        timeoutTicks = if (api.timeout > 0) api.timeout.toLong() else 6000L
         deadlineTick = scheduler.currentTick + timeoutTicks
         val pending = SchedulerImpl.PendingJob(
             pollFn = { pollOnce() },

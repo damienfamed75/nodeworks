@@ -82,6 +82,7 @@ class CpuOpExecutor(private val cpu: CraftingCoreBlockEntity) : CraftScheduler.O
          *  take each input from a single kind: the op then runs one batch per call, like
          *  a serial recipe, and each call picks kinds that cover it. */
         val split: Boolean = false,
+        val bankWait: BankWait = BankWait(),
     )
 
     /** Cumulative handler retries per op, survives across [processState] entries being
@@ -1612,6 +1613,10 @@ class CpuOpExecutor(private val cpu: CraftingCoreBlockEntity) : CraftScheduler.O
                     CraftScheduler.OpResult.Failed("Block handler '${apiMatch.api.name}' completed sync with failure")
                 }
             }
+            is BlockProcessingHandler.InvokeResult.WaitingForPeers -> {
+                op.readyAt = lvl.gameTime + invokeResult.ticks
+                CraftScheduler.OpResult.Deferred
+            }
             is BlockProcessingHandler.InvokeResult.Retry -> {
                 // Mirrors the Lua "destination unavailable" retry path. The
                 // block path guarantees no buffer mutation on routing failure
@@ -1655,19 +1660,32 @@ class CpuOpExecutor(private val cpu: CraftingCoreBlockEntity) : CraftScheduler.O
         val remaining = chunk.nextChunk
         val inputs = effectiveInputs(op, apiMatch.api)
         val channelKeys = apiMatch.api.inputs.map { handlerBE.channelKeyFor(it) }
-        // The probe checks the kinds of copy that will really move, data and all.
-        val probeInputs = if (apiMatch.api.metadataAny)
-            pickInputKinds(inputs, inputs.map { it.count.toLong() }) ?: inputs
-        else inputs
-        // The probe is an upper bound, it checks each input on its own. The call itself
-        // sends whole batches a step at a time and stops at the first one that won't fit.
-        // When the probe sees no room, one batch still goes to the call: its simulate moves
-        // nothing on refusal and says whether the machine itself is full or the route failed.
-        val batches = BlockProcessingHandler.fittingBatches(apiMatch.api, handlerBE, remaining, probeInputs, channelKeys)
-            .coerceAtLeast(1L)
-        // "Metadata: Any" moves the kinds of copy in the buffer, data and all.
-        val callInputs = dispatchInputs(op, apiMatch.api, inputs.map { it.count.toLong() * batches })
-            ?: return BlockProcessingHandler.InvokeResult.Retry("the buffer can't cover '${apiMatch.api.name}' from one kind of each input")
+        // The whole remainder goes to the call. It sends whole batches a step at a time,
+        // spreads them over the machine bank by what each machine really takes (inputs placed
+        // together, so a machine that takes one input only once another is in counts), and
+        // stops where nothing more fits; a refusal moves nothing. A probe here could only read
+        // low, checking each input on its own, and cap the bank below what it takes.
+        // "Metadata: Any" moves the kinds of copy in the buffer, data and all, and the buffer
+        // may not cover the whole remainder from one kind of each input: then the call gets
+        // what the machines' input cards take, and failing that one batch.
+        var batches = remaining
+        if (apiMatch.api.metadataAny && batches > 1L) {
+            // Kinds are picked for the call's demand, copies with data first. Picked for the
+            // whole remainder, only the plain bucket may cover it, and the copies an exact op
+            // later needs would go first; sized to what the input cards take, the copies
+            // with data go first as before. A probe that sees no room keeps the remainder.
+            val probeInputs = pickInputKinds(inputs, inputs.map { it.count.toLong() }) ?: inputs
+            val probed = BlockProcessingHandler.fittingBatches(apiMatch.api, handlerBE, remaining, probeInputs, channelKeys)
+            if (probed > 0L) batches = probed
+        }
+        var callInputs = dispatchInputs(op, apiMatch.api, inputs.map { it.count.toLong() * batches })
+        if (callInputs == null && batches > 1L) {
+            batches = 1L
+            callInputs = dispatchInputs(op, apiMatch.api, inputs.map { it.count.toLong() })
+        }
+        if (callInputs == null) {
+            return BlockProcessingHandler.InvokeResult.Retry("the buffer can't cover '${apiMatch.api.name}' from one kind of each input")
+        }
         val sent = BlockProcessingHandler.invokeBatches(
             cpu = cpu,
             level = lvl,
@@ -1677,6 +1695,7 @@ class CpuOpExecutor(private val cpu: CraftingCoreBlockEntity) : CraftScheduler.O
             opId = op.id,
             inputs = callInputs,
             channelKeys = channelKeys,
+            bankWait = progress.bankWait,
         )
         val result = sent.result
         if (result is BlockProcessingHandler.InvokeResult.InProgress || result is BlockProcessingHandler.InvokeResult.CompletedSync) {
@@ -1807,7 +1826,8 @@ class CpuOpExecutor(private val cpu: CraftingCoreBlockEntity) : CraftScheduler.O
             // Persisted template stacks carry variant components, so the
             // poll matches the exact output variant.
             outputs = resumeOutputs.map { it.first },
-            timeout = 6000,
+            // The recipe's own timeout when its Processing Set is still on the network.
+            timeout = snapshot.findProcessingApiByName(info.processingApiName)?.api?.timeout?.takeIf { it > 0 } ?: 6000,
             serial = false
         )
         val resumeJob = ProcessingJob(syntheticApi, cpu, lvl, scheduler, pending, resumeOutputs, op.id)
