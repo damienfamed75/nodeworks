@@ -82,6 +82,7 @@ class CpuOpExecutor(private val cpu: CraftingCoreBlockEntity) : CraftScheduler.O
          *  take each input from a single kind: the op then runs one batch per call, like
          *  a serial recipe, and each call picks kinds that cover it. */
         val split: Boolean = false,
+        val bankWait: BankWait = BankWait(),
     )
 
     /** Cumulative handler retries per op, survives across [processState] entries being
@@ -1612,6 +1613,10 @@ class CpuOpExecutor(private val cpu: CraftingCoreBlockEntity) : CraftScheduler.O
                     CraftScheduler.OpResult.Failed("Block handler '${apiMatch.api.name}' completed sync with failure")
                 }
             }
+            is BlockProcessingHandler.InvokeResult.WaitingForPeers -> {
+                op.readyAt = lvl.gameTime + invokeResult.ticks
+                CraftScheduler.OpResult.Deferred
+            }
             is BlockProcessingHandler.InvokeResult.Retry -> {
                 // Mirrors the Lua "destination unavailable" retry path. The
                 // block path guarantees no buffer mutation on routing failure
@@ -1690,6 +1695,7 @@ class CpuOpExecutor(private val cpu: CraftingCoreBlockEntity) : CraftScheduler.O
             opId = op.id,
             inputs = callInputs,
             channelKeys = channelKeys,
+            bankWait = progress.bankWait,
         )
         val result = sent.result
         if (result is BlockProcessingHandler.InvokeResult.InProgress || result is BlockProcessingHandler.InvokeResult.CompletedSync) {

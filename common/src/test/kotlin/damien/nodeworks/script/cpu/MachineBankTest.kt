@@ -83,4 +83,65 @@ class MachineBankTest {
             Triple("top", "coal", 1L), Triple("right", "iron", 3L), Triple("left", "iron", 2L),
         ), calls)
     }
+
+    @Test
+    fun shortLastShareDoesNotGrabTheNextOrder() {
+        val wait = BankWait()
+        val previous = LongArray(8)
+        MachineBank(IntArray(8)) { MachineProbe(64, 0, true) }.dispatch(39) { i, share ->
+            previous[i] = share
+            StepOutcome(share, null, false)
+        }
+        assertArrayEquals(longArrayOf(5, 5, 5, 5, 5, 5, 5, 4), previous)
+        val delivered = LongArray(8)
+        fun dispatch(now: Long, lastOnly: Boolean, busy: Boolean): StepOutcome {
+            val bank = MachineBank(IntArray(8)) { i ->
+                MachineProbe(if (lastOnly && previous[i] > 4) 0 else 64, 0, true)
+            }
+            return bank.dispatch(40, { wait.delay(now) { busy } }) { i, share ->
+                delivered[i] += share
+                StepOutcome(share, null, false)
+            }!!
+        }
+        assertEquals(5, dispatch(0, true, true).retryAfter)
+        assertEquals(5, dispatch(195, true, true).retryAfter)
+        assertArrayEquals(LongArray(8), delivered)
+        assertEquals(40L, dispatch(200, false, false).sent)
+        assertArrayEquals(LongArray(8) { 5 }, delivered)
+    }
+
+    @Test
+    fun permanentlyBlockedPeersCannotKeepExtendingTheWait() {
+        val wait = BankWait()
+        fun attempt(now: Long) = MachineBank(IntArray(2)) {
+            MachineProbe(if (it == 0) 64 else 0, 0, true)
+        }.dispatch(40, { wait.delay(now) { true } }) { _, share ->
+            StepOutcome(share, null, false)
+        }!!
+        assertEquals(5, attempt(50).retryAfter)
+        assertEquals(1, attempt(249).retryAfter)
+        assertEquals(40L, attempt(250).sent)
+    }
+
+    @Test
+    fun noActiveJobGetsOnlyOneTickAndFinishedJobReleasesEarly() {
+        val idle = BankWait()
+        assertEquals(1, idle.delay(10) { false })
+        assertEquals(0, idle.delay(11) { false })
+        val busy = BankWait()
+        assertEquals(5, busy.delay(10) { true })
+        assertEquals(0, busy.delay(15) { false })
+    }
+
+    @Test
+    fun singleMachinePriorityAndSmallOrdersSkipTheWait() {
+        fun attempt(priorities: IntArray, count: Long) = MachineBank(priorities) {
+            MachineProbe(if (it == 0) 64 else 0, priorities[it], true)
+        }.dispatch(count, { error("unexpected wait") }) { _, share ->
+            StepOutcome(share, null, false)
+        }!!.sent
+        assertEquals(40L, attempt(intArrayOf(0), 40))
+        assertEquals(40L, attempt(intArrayOf(10, 0), 40))
+        assertEquals(1L, attempt(intArrayOf(0, 0), 1))
+    }
 }

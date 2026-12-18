@@ -24,7 +24,11 @@ internal class MachineBank(private val priorities: IntArray, private val probe: 
     private val refused = BooleanArray(priorities.size)
 
     /** Null means no candidate has item storage. Only then may the caller pool cards. */
-    fun dispatch(batches: Long, send: (Int, Long) -> StepOutcome): StepOutcome? {
+    fun dispatch(
+        batches: Long,
+        waitForPeers: (() -> Int)? = null,
+        send: (Int, Long) -> StepOutcome,
+    ): StepOutcome? {
         var sent = 0L
         var full = true
         var reason: String? = null
@@ -33,6 +37,19 @@ internal class MachineBank(private val priorities: IntArray, private val probe: 
             probeEnoughFor(left)
             val shares = plan(left)
             if (shares.all { it == 0L }) break
+            // Only defer before the first insert. Once a step has moved anything, finish
+            // the dispatch and register its output pull in this same call.
+            if (sent == 0L && waitForPeers != null && shares.any { it > 1L }) {
+                val blocked = mutableSetOf<Int>()
+                for (i in shares.indices) {
+                    val machine = probes[i]!!
+                    if (machine.hasStorage && machine.cap == 0L) blocked += priorities[i]
+                }
+                if (shares.indices.any { shares[it] > 1L && probes[it]!!.priority in blocked }) {
+                    val delay = waitForPeers()
+                    if (delay > 0) return StepOutcome(0, null, false, retryAfter = delay)
+                }
+            }
             for ((i, share) in shares.withIndex()) {
                 if (share == 0L) continue
                 val result = send(i, share)
@@ -99,4 +116,23 @@ internal class MachineBank(private val priorities: IntArray, private val probe: 
 }
 
 /** [lost]: a failed step couldn't pull every input it had placed back out. */
-internal data class StepOutcome(val sent: Long, val reason: String?, val full: Boolean, val lost: Boolean = false)
+internal data class StepOutcome(val sent: Long, val reason: String?, val full: Boolean, val lost: Boolean = false, val retryAfter: Int = 0)
+
+/** One wait budget per pending chunk. A 39-batch order on eight machines can leave
+ * one machine idle a whole cycle early. Bound the wait because output cards can be
+ * shared with unrelated jobs, and a blocked input may never accept this recipe. */
+internal class BankWait {
+    private var deadline: Long? = null
+
+    fun delay(now: Long, busy: () -> Boolean): Int {
+        val end = deadline
+        if (end != null && now >= end) return 0
+        if (!busy()) {
+            if (end != null) return 0
+            deadline = now + 1
+            return 1
+        }
+        val until = end ?: (now + 200L).also { deadline = it }
+        return minOf(5L, until - now).toInt()
+    }
+}

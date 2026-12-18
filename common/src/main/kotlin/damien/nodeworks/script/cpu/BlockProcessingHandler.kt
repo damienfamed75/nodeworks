@@ -55,6 +55,7 @@ object BlockProcessingHandler {
         /** Output pull completed during invocation (rare, the recipe's
          *  outputs were sitting in the cards already). */
         data class CompletedSync(val pending: CraftingHelper.PendingHandlerJob) : InvokeResult()
+        class WaitingForPeers(val ticks: Int) : InvokeResult()
         /** Routing failed for a recoverable reason (no capacity, no matching
          *  cards). Executor treats this like the Lua "destination unavailable"
          *  retry path. [machineFull] marks a machine with no room for the inputs, which is
@@ -115,7 +116,7 @@ object BlockProcessingHandler {
      * [inputs] carry one batch's count per slot. Returns [InvokeResult.Retry] with 0
      * batches when not even one fits.
      */
-    fun invokeBatches(
+    internal fun invokeBatches(
         cpu: CraftingCoreBlockEntity,
         level: ServerLevel,
         api: ProcessingStorageBlockEntity.ProcessingApiInfo,
@@ -124,6 +125,7 @@ object BlockProcessingHandler {
         opId: Int,
         inputs: List<damien.nodeworks.script.RecipeIngredient>,
         channelKeys: List<damien.nodeworks.script.BufferKey.Key>,
+        bankWait: BankWait? = null,
     ): BatchInvoke {
         val handlerLevel = handlerBE.level as? ServerLevel ?: return BatchInvoke(
             InvokeResult.Failed("handler block at ${handlerBE.blockPos} has no server level"), 0L,
@@ -160,9 +162,13 @@ object BlockProcessingHandler {
         val bank = MachineBank(IntArray(machines.size) { machines[it].topPriority }) { i ->
             probeMachine(handlerLevel, machines[i].slots, maxBatches)
         }
-        val (sent, reason, full, lostInputs) = bank.dispatch(maxBatches) { i, share ->
+        val outcome = bank.dispatch(maxBatches, waitForPeers = {
+            bankWait?.delay(level.gameTime) { machineBusy(handlerLevel, outputCards) } ?: 0
+        }) { i, share ->
             sendSteps(handlerLevel, cpu, api, machines[i].slots, share)
         } ?: sendSteps(handlerLevel, cpu, api, slots, maxBatches)
+        if (outcome.retryAfter > 0) return BatchInvoke(InvokeResult.WaitingForPeers(outcome.retryAfter), 0L)
+        val (sent, reason, full, lostInputs) = outcome
         if (lostInputs) {
             // Part of a batch is stuck in a machine that wouldn't give it back. Carrying on
             // would send more after it and strand those too, so the op fails and says so.
@@ -469,9 +475,12 @@ object BlockProcessingHandler {
         val handlerLevel = handlerBE.level as? ServerLevel ?: return false
         val snapshot = NetworkDiscovery.discoverNetwork(handlerLevel, handlerBE.blockPos.relative(handlerBE.frontFace))
         val outputChannel = ChannelFilter.Color(handlerBE.outputChannel)
-        val machines = NetworkStorageHelper.getStorageCards(snapshot)
-            .filter { outputChannel.matches(it.channel) }
-            .mapNotNull { (it.capability as? damien.nodeworks.card.StorageSideCapability)?.adjacentPos }
+        val outputs = NetworkStorageHelper.getStorageCards(snapshot).filter { outputChannel.matches(it.channel) }
+        return machineBusy(handlerLevel, outputs)
+    }
+
+    private fun machineBusy(handlerLevel: ServerLevel, outputs: List<CardSnapshot>): Boolean {
+        val machines = outputs.mapNotNull { (it.capability as? damien.nodeworks.card.StorageSideCapability)?.adjacentPos }
             .map { net.minecraft.core.GlobalPos.of(handlerLevel.dimension(), it) }
             .toSet()
         return damien.nodeworks.script.ResumeScheduler.scheduler.hasActiveJobOnMachines(machines)
