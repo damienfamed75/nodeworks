@@ -79,4 +79,16 @@ class MachineSharesTest {
         assertEquals(16L, shares[2])
         assertEquals(0L, shares[0])
     }
+
+    @Test
+    fun withoutSpreadEachMachineFillsBeforeTheNext() {
+        val shares = MachineShares.plan(40, longArrayOf(16, 64, 64), IntArray(3), spread = false)
+        assertArrayEquals(longArrayOf(16, 24, 0), shares)
+    }
+
+    @Test
+    fun withoutSpreadPriorityStillComesFirst() {
+        val shares = MachineShares.plan(40, longArrayOf(64, 64, 8), intArrayOf(0, 0, 5), spread = false)
+        assertArrayEquals(longArrayOf(32, 0, 8), shares)
+    }
 }

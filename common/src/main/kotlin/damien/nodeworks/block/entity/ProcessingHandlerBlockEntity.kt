@@ -139,6 +139,11 @@ open class ProcessingHandlerBlockEntity(
      *  for the op using it, see [damien.nodeworks.script.cpu.HandlerReservations]. */
     open val exclusiveUse: Boolean get() = false
 
+    /** True when a call shares its batches out over every machine behind the input cards.
+     *  False fills one machine before the next gets any, see
+     *  [damien.nodeworks.script.cpu.BlockProcessingHandler.invokeBatches]. */
+    open val distributed: Boolean get() = true
+
     /** Per-input-variant channel. Keyed on [damien.nodeworks.script.BufferKey.Key]
      *  so the same recipe can bind different channels to different variants of
      *  the same itemId (e.g. Strength Potion on BLUE and Fire Resistance Potion

@@ -10,6 +10,10 @@ object MachineShares {
      * the machines' totals (already + share) as evenly as their room allows, the first
      * machines in order taking the extras.
      *
+     * With [spread] off the batches are not shared: each machine in that same order takes
+     * all it has room for before the next one gets any, so one machine runs the whole call
+     * when it can.
+     *
      * O(n log n) for n machines: each priority tier finds its water level by binary search.
      */
     fun plan(
@@ -17,6 +21,7 @@ object MachineShares {
         caps: LongArray,
         priorities: IntArray,
         already: LongArray = LongArray(caps.size),
+        spread: Boolean = true,
     ): LongArray {
         val shares = LongArray(caps.size)
         if (batches <= 0L) return shares
@@ -27,10 +32,22 @@ object MachineShares {
         while (start < order.size && left > 0L) {
             var end = start
             while (end < order.size && priorities[order[end]] == priorities[order[start]]) end++
-            left -= fillTier(order.subList(start, end), left, caps, already, shares)
+            left -= if (spread) fillTier(order.subList(start, end), left, caps, already, shares)
+            else fillInOrder(order.subList(start, end), left, caps, shares)
             start = end
         }
         return shares
+    }
+
+    /** Gives [tier] up to [left] batches, each machine taking all it can before the next. */
+    private fun fillInOrder(tier: List<Int>, left: Long, caps: LongArray, shares: LongArray): Long {
+        var rem = left
+        for (i in tier) {
+            if (rem <= 0L) break
+            shares[i] = minOf(caps[i], rem)
+            rem -= shares[i]
+        }
+        return left - rem
     }
 
     /** Gives [tier] (in order) up to [left] batches, leveling already + share. Returns how many. */

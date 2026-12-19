@@ -8,6 +8,7 @@ import damien.nodeworks.compat.mouseX
 import damien.nodeworks.compat.mouseY
 import damien.nodeworks.compat.renderComponentTooltip
 import damien.nodeworks.network.MultiProcessingHandlerSetChannelPayload
+import damien.nodeworks.network.MultiProcessingHandlerSetDistributedPayload
 import damien.nodeworks.network.MultiProcessingHandlerSetModePayload
 import damien.nodeworks.network.MultiProcessingHandlerSetParallelPayload
 import damien.nodeworks.network.MultiProcessingHandlerTogglePayload
@@ -84,13 +85,16 @@ class MultiProcessingHandlerScreen(
         private const val CHECK_PAD = 3
 
         private const val FOOTER_Y = LIST_Y + LIST_H + 4
-        /** A label line, a gap, and the toggle row beneath it. */
-        private const val FOOTER_H = 9 + 2 + 16
+        /** The toggles' labels line, the toggle row, then the channel row beneath. */
+        private const val TOGGLE_ROW_Y = FOOTER_Y + 9 + 2
+        private const val CHANNEL_ROW_Y = TOGGLE_ROW_Y + 16 + 4
+        private const val FOOTER_H = CHANNEL_ROW_Y + 16 - FOOTER_Y
         private const val BUTTON_SIZE = 14
         /** The Processing Set editor's toggle, same slices and size. */
         private const val TOGGLE_W = 48
         private const val TOGGLE_H = 16
-        private const val TOGGLE_GAP = 6
+        /** Room between the two toggles for "Distributed", which is wider than a toggle. */
+        private const val TOGGLE_GAP = 16
         private const val IMAGE_H = FOOTER_Y + FOOTER_H + OUTER_PAD
 
         private const val LABEL_GRAY = 0xFFAAAAAA.toInt()
@@ -154,7 +158,7 @@ class MultiProcessingHandlerScreen(
         addRenderableWidget(searchBox)
 
         val be = entity()
-        val pickerY = topPos + FOOTER_Y + FOOTER_H - TOGGLE_H
+        val pickerY = topPos + CHANNEL_ROW_Y
         val input = ChannelPickerWidget(
             x = leftPos + OUTER_PAD + font.width("In") + 4,
             y = pickerY,
@@ -610,24 +614,24 @@ class MultiProcessingHandlerScreen(
     }
 
     private fun drawFooter(graphics: GuiGraphicsExtractor, mouseX: Int, mouseY: Int) {
-        val rowY = topPos + FOOTER_Y + FOOTER_H - TOGGLE_H
+        val rowY = topPos + CHANNEL_ROW_Y
         val textY = rowY + (TOGGLE_H - font.lineHeight) / 2 + 1
         graphics.drawString(font, "In", leftPos + OUTER_PAD, textY, LABEL_GRAY)
         inputPicker?.let { graphics.drawString(font, "Out", it.x + ChannelPickerWidget.SWATCH + 12, textY, LABEL_GRAY) }
 
-        // Parallel toggle with its label above, the Processing Set editor's control.
-        val parallel = entity()?.parallel == true
-        val (tx, ty, tw, th) = parallelToggleBounds().toList()
-        val label = "Parallel"
-        graphics.drawString(font, label, tx + (tw - font.width(label)) / 2, topPos + FOOTER_Y, LABEL_GRAY)
-        (if (parallel) NineSlice.TOGGLE_ACTIVE else NineSlice.TOGGLE_INACTIVE).draw(graphics, tx, ty, tw, th)
-        if (mouseX in tx until tx + tw && mouseY in ty until ty + th) {
-            queueTooltip(
-                mouseX, mouseY,
-                if (parallel) "Several recipes may run through this handler at once"
-                else "One recipe at a time, other crafts wait or run elsewhere",
-            )
-        }
+        // Parallel and Distributed toggles with their labels above, the Processing Set
+        // editor's control.
+        val be = entity()
+        drawToggle(
+            graphics, mouseX, mouseY, parallelToggleBounds(), "Parallel", be?.parallel == true,
+            "Several recipes may run through this handler at once",
+            "One recipe at a time, other crafts wait or run elsewhere",
+        )
+        drawToggle(
+            graphics, mouseX, mouseY, distributedToggleBounds(), "Distributed", be?.distributed != false,
+            "A craft's batches are shared out over the machines",
+            "A craft fills one machine before the next, an idle machine first",
+        )
 
         val (hx, hy, hw, hh) = helpButtonBounds().toList()
         val helpHover = mouseX in hx until hx + hw && mouseY in hy until hy + hh
@@ -636,16 +640,31 @@ class MultiProcessingHandlerScreen(
         if (helpHover) queueTooltip(mouseX, mouseY, "Open guidebook")
     }
 
+    private fun drawToggle(
+        graphics: GuiGraphicsExtractor, mouseX: Int, mouseY: Int, bounds: IntArray,
+        label: String, on: Boolean, onTip: String, offTip: String,
+    ) {
+        val (tx, ty, tw, th) = bounds.toList()
+        graphics.drawString(font, label, tx + (tw - font.width(label)) / 2, topPos + FOOTER_Y, LABEL_GRAY)
+        (if (on) NineSlice.TOGGLE_ACTIVE else NineSlice.TOGGLE_INACTIVE).draw(graphics, tx, ty, tw, th)
+        if (mouseX in tx until tx + tw && mouseY in ty until ty + th) queueTooltip(mouseX, mouseY, if (on) onTip else offTip)
+    }
+
     private fun helpButtonBounds(): IntArray {
         val x = leftPos + IMAGE_W - OUTER_PAD - BUTTON_SIZE
-        val y = topPos + FOOTER_Y + FOOTER_H - TOGGLE_H + (TOGGLE_H - BUTTON_SIZE) / 2
+        val y = topPos + CHANNEL_ROW_Y + (TOGGLE_H - BUTTON_SIZE) / 2
         return intArrayOf(x, y, BUTTON_SIZE, BUTTON_SIZE)
     }
 
+    /** The two toggles sit centred in the footer, Parallel then Distributed. */
     private fun parallelToggleBounds(): IntArray {
-        val x = leftPos + IMAGE_W - OUTER_PAD - BUTTON_SIZE - TOGGLE_GAP - TOGGLE_W
-        val y = topPos + FOOTER_Y + FOOTER_H - TOGGLE_H
-        return intArrayOf(x, y, TOGGLE_W, TOGGLE_H)
+        val x = leftPos + (IMAGE_W - TOGGLE_W * 2 - TOGGLE_GAP) / 2
+        return intArrayOf(x, topPos + TOGGLE_ROW_Y, TOGGLE_W, TOGGLE_H)
+    }
+
+    private fun distributedToggleBounds(): IntArray {
+        val x = leftPos + (IMAGE_W - TOGGLE_W * 2 - TOGGLE_GAP) / 2 + TOGGLE_W + TOGGLE_GAP
+        return intArrayOf(x, topPos + TOGGLE_ROW_Y, TOGGLE_W, TOGGLE_H)
     }
 
     // ---- Input ----
@@ -733,6 +752,13 @@ class MultiProcessingHandlerScreen(
             playClickSound()
             val enabled = entity()?.parallel != true
             PlatformServices.clientNetworking.sendToServer(MultiProcessingHandlerSetParallelPayload(menu.devicePos, enabled))
+            return true
+        }
+        val (dx, dy, dw, dh) = distributedToggleBounds().toList()
+        if (mx in dx until dx + dw && my in dy until dy + dh) {
+            playClickSound()
+            val enabled = entity()?.distributed == false
+            PlatformServices.clientNetworking.sendToServer(MultiProcessingHandlerSetDistributedPayload(menu.devicePos, enabled))
             return true
         }
         val (hx, hy, hw, hh) = helpButtonBounds().toList()
