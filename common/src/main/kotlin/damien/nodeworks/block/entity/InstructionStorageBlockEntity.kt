@@ -85,10 +85,21 @@ class InstructionStorageBlockEntity(
     }
 
     /** All Instruction Sets from this block plus every face-adjacent InstructionStorage in the cluster. */
-    fun getAllInstructionSets(): List<InstructionSetInfo> {
+    fun getAllInstructionSets(): List<InstructionSetInfo> = getInstructionSetsOf(clusterMembers())
+
+    /** This block's cluster, in search order from here (this block first). A network
+     *  walk takes it once per cluster and skips the other members, instead of searching
+     *  the whole cluster again for each one. */
+    fun clusterMembers(): Set<BlockPos> {
+        val lvl = level ?: return setOf(worldPosition)
+        return clusterPositions(lvl)
+    }
+
+    /** The Instruction Sets of the cluster members at [positions], in that order. */
+    fun getInstructionSetsOf(positions: Iterable<BlockPos>): List<InstructionSetInfo> {
         val lvl = level ?: return getInstructionSets()
         val all = mutableListOf<InstructionSetInfo>()
-        for (pos in clusterPositions(lvl)) {
+        for (pos in positions) {
             val entity = lvl.getBlockEntity(pos) as? InstructionStorageBlockEntity ?: continue
             all.addAll(entity.getInstructionSets())
         }

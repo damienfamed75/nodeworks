@@ -110,10 +110,21 @@ class ProcessingStorageBlockEntity(
     }
 
     /** All Processing Sets from this block plus every face-adjacent ProcessingStorage in the cluster. */
-    fun getAllProcessingApis(): List<ProcessingApiInfo> {
+    fun getAllProcessingApis(): List<ProcessingApiInfo> = getProcessingApisOf(clusterMembers())
+
+    /** This block's cluster, in search order from here (this block first). A network
+     *  walk takes it once per cluster and skips the other members, instead of searching
+     *  the whole cluster again for each one. */
+    fun clusterMembers(): Set<BlockPos> {
+        val lvl = level ?: return setOf(worldPosition)
+        return clusterPositions(lvl)
+    }
+
+    /** The Processing Sets of the cluster members at [positions], in that order. */
+    fun getProcessingApisOf(positions: Iterable<BlockPos>): List<ProcessingApiInfo> {
         val lvl = level ?: return getProcessingApis()
         val all = mutableListOf<ProcessingApiInfo>()
-        for (pos in clusterPositions(lvl)) {
+        for (pos in positions) {
             val entity = lvl.getBlockEntity(pos) as? ProcessingStorageBlockEntity ?: continue
             all.addAll(entity.getProcessingApis())
         }

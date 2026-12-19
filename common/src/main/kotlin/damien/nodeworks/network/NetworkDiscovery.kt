@@ -97,10 +97,11 @@ object NetworkDiscovery {
         // A second controller in the same subgraph drops the snapshot's controller so
         // the network reads as offline and downstream consumers refuse to run.
         var controllerCount = 0
-        // Cluster anchors so each multi-block storage's recipes get recorded once,
-        // not once per cluster member the BFS happens to visit.
-        val processingClustersSeen = mutableSetOf<BlockPos>()
-        val instructionClustersSeen = mutableSetOf<BlockPos>()
+        // Members of the storage clusters already recorded, so each multi-block storage's
+        // recipes get recorded once, not once per member the BFS happens to visit, and its
+        // cluster is searched once rather than again from every member.
+        val processingClusterMembers = HashSet<BlockPos>()
+        val instructionClusterMembers = HashSet<BlockPos>()
         // Ids of the micro anchors walked, so a caller can tell an id lent by one of
         // them from a controller id that is still valid while the controller is unloaded.
         val microAnchorIds = mutableSetOf<UUID>()
@@ -116,16 +117,18 @@ object NetworkDiscovery {
             when (connectable) {
                 is NodeBlockEntity -> nodes.add(snapshotNode(connectable))
                 is InstructionStorageBlockEntity -> {
-                    if (instructionClustersSeen.add(connectable.getClusterAnchor())) {
-                        val clusterSets = connectable.getAllInstructionSets()
+                    if (connectable.blockPos !in instructionClusterMembers) {
+                        val members = connectable.clusterMembers().filter { instructionClusterMembers.add(it) }
+                        val clusterSets = connectable.getInstructionSetsOf(members)
                         if (clusterSets.isNotEmpty()) {
                             crafters.add(CrafterSnapshot(connectable.blockPos, clusterSets))
                         }
                     }
                 }
                 is ProcessingStorageBlockEntity -> {
-                    if (processingClustersSeen.add(connectable.getClusterAnchor())) {
-                        val clusterApis = connectable.getAllProcessingApis()
+                    if (connectable.blockPos !in processingClusterMembers) {
+                        val members = connectable.clusterMembers().filter { processingClusterMembers.add(it) }
+                        val clusterApis = connectable.getProcessingApisOf(members)
                         if (clusterApis.isNotEmpty()) {
                             processingApis.add(ProcessingApiSnapshot(connectable.blockPos, clusterApis))
                         }
