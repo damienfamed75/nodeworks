@@ -186,7 +186,9 @@ craft that finishes resets the wait, and so do `:every` and `:start`. Pulling
 from sources still runs every interval.
 
 Missing ingredients and busy CPUs are silent by default, since a stocker
-expects them. Add `:verbose()` to see them in the terminal log.
+expects them. Add `:verbose()` to see them in the terminal log. A stocker that
+has been waiting on busy CPUs for over 60 seconds says so once in the log, even
+without `:verbose()`.
 
 ### Counting stock on big servers
 

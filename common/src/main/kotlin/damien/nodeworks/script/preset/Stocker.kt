@@ -140,9 +140,16 @@ class StockerBuilder(
     private var waitingOnCpus: List<net.minecraft.core.BlockPos>? = null
     private var waitingSince: Long = 0L
 
+    /** First tick of the current stretch in which every CPU that fits the craft was busy,
+     *  or null. Busy CPUs are silent outside `:verbose()`, so after [BUSY_NOTICE_TICKS]
+     *  the stocker says once that it's still waiting, see [noteBusyCpus]. */
+    private var busySince: Long? = null
+    private var busyNoticeLogged = false
+
     override fun onScheduleChanged() {
         craftBackoff.reset()
         waitingOnCpus = null
+        endBusyStretch()
     }
 
     // Per-snapshot cached resolutions. Sources expand wildcards (e.g. `"chest_*"` fans
@@ -298,7 +305,7 @@ class StockerBuilder(
 
         val stock = StockNeed(keepAmount, pendingCraftCount, current, countWasLive, ::liveStock)
         var need = stock.staleNeed
-        if (need <= 0) return
+        if (need <= 0) return endBusyStretch()
 
         // A shortage seen in an aged copy is counted again live before anything is
         // moved or crafted for it, so stock a player or machine added meanwhile isn't
@@ -317,7 +324,7 @@ class StockerBuilder(
         val drains = mode == StockerMode.CRAFT_ONLY && (targetRef is CardRef.Named || targetRef is CardRef.Channel)
         if (pulls || drains) {
             need = stock.liveNeed()
-            if (need <= 0) return
+            if (need <= 0) return endBusyStretch()
         }
 
         // Counting isn't moving: the moves below get their full time however long the
@@ -327,7 +334,7 @@ class StockerBuilder(
         // 2. Pulling phase (PULL_ONLY / POOL_ONLY / POOL_OR_CRAFT).
         if (mode != StockerMode.CRAFT_ONLY) {
             need = pullIntoTarget(snapshot, level, targetRef, filterPred, need)
-            if (need <= 0) return
+            if (need <= 0) return endBusyStretch()
         }
 
         // 2b. CRAFT_ONLY with a Named/Channel target: the CPU writes craft output back into
@@ -339,7 +346,7 @@ class StockerBuilder(
         if (mode == StockerMode.CRAFT_ONLY && (targetRef is CardRef.Named || targetRef is CardRef.Channel)) {
             val drained = capped(need.toLong()) { movePoolToTarget(snapshot, level, targetRef, filterPred, it) }
             need = (need - drained.toInt()).coerceAtLeast(0)
-            if (need <= 0) return
+            if (need <= 0) return endBusyStretch()
         }
 
         // 2c. Out of move time (the moves themselves were slow): the pulls or drains
@@ -537,7 +544,7 @@ class StockerBuilder(
             CraftingHelper.CpuAvailability.NONE_FORMED -> {
                 // Only a real shortage counts as a failed craft: one seen in an older copy
                 // could otherwise hold the stocker back after a CPU forms.
-                if (confirmNeed() <= 0) return
+                if (confirmNeed() <= 0) return endBusyStretch()
                 craftBackoff.onFailure(now, intervalTicks)
                 reportCraftFailure(CraftingHelper.noFormedCpuReason(snapshot), now)
                 return
@@ -546,7 +553,7 @@ class StockerBuilder(
 
         // Checked last, after the cheap reasons not to craft, so a stocker that can't
         // craft anyway doesn't pay for a live count on every run.
-        val batch = StockNeed.craftBatch(confirmNeed(), batchSize) ?: return
+        val batch = StockNeed.craftBatch(confirmNeed(), batchSize) ?: return endBusyStretch()
 
         CraftingHelper.currentPendingJob = null
         val result = try {
@@ -582,6 +589,7 @@ class StockerBuilder(
             return
         }
 
+        endBusyStretch()
         pendingCraftCount += batch
         // The wait resets only once a craft finishes. One that fails while running (its
         // recipe gone after a pack update, a handler that never delivers) counts as a
@@ -606,6 +614,7 @@ class StockerBuilder(
      *  stocker reports its block only on change or after a quiet period. Other planning
      *  failures (no CPU, no handler, buffer too small) always surface. */
     private fun reportCraftFailure(reason: String, tick: Long) {
+        if (reason == CraftingHelper.ALL_CPUS_BUSY) noteBusyCpus(tick) else endBusyStretch()
         val transient = reason.startsWith("Missing ingredients") || reason == CraftingHelper.ALL_CPUS_BUSY
         if (transient && !verboseLogging) return
         val changed = reason != lastLoggedReason
@@ -615,6 +624,26 @@ class StockerBuilder(
             lastLoggedReason = reason
             lastLoggedTick = tick
         }
+    }
+
+    /** Busy CPUs are expected for a while, so they're silent by default. A stocker that
+     *  has waited on them for [BUSY_NOTICE_TICKS] says so once, so it doesn't look like
+     *  it stopped working for no reason. `:verbose()` already logs every wait. */
+    private fun noteBusyCpus(tick: Long) {
+        val since = busySince ?: tick.also { busySince = it }
+        if (busyNoticeLogged || verboseLogging || tick - since < BUSY_NOTICE_TICKS) return
+        busyNoticeLogged = true
+        engine.logError(
+            "[stocker] Waiting for a Crafting CPU for over ${BUSY_NOTICE_TICKS / 20} s: " +
+                CraftingHelper.ALL_CPUS_BUSY
+        )
+    }
+
+    /** The stocker crafted, stopped needing to, or failed for another reason: a later
+     *  wait on busy CPUs starts its own stretch. */
+    private fun endBusyStretch() {
+        busySince = null
+        busyNoticeLogged = false
     }
 
     override fun populateMethods(t: LuaTable) {
@@ -665,6 +694,10 @@ class StockerBuilder(
         /** How long a stocker waits on the CPUs that fit its craft before planning again
          *  regardless, 30 s at 20 tps. */
         private const val BUSY_REPLAN_TICKS = 600L
+
+        /** How long a stocker waits on busy CPUs before it says so once outside
+         *  `:verbose()`, 60 s at 20 tps. */
+        private const val BUSY_NOTICE_TICKS = 1200L
 
         /** Runs in a row that may skip crafting because move time ran out, see tickOnce. */
         private const val MAX_OUT_OF_MOVE_TIME_RUNS = 3
