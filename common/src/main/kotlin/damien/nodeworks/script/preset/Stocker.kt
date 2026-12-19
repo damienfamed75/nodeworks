@@ -266,8 +266,10 @@ class StockerBuilder(
         countLiveNext = false
         val pred = stackPred
         val namedStorage = if (targetRef is CardRef.Named) {
-            val card = resolvedTarget as? ResolvedRef.Card ?: return
-            CardStorage.forCard(level, card.snapshot, card.faceOverride) ?: return
+            // A target that's gone ends a wait on busy CPUs: once it's back, a new wait
+            // starts its own minute.
+            val card = resolvedTarget as? ResolvedRef.Card ?: return endBusyStretch()
+            CardStorage.forCard(level, card.snapshot, card.faceOverride) ?: return endBusyStretch()
         } else null
         // Storages that answered from an older copy, with what they answered, so the
         // live recount reads only those again and keeps the rest of the first count.
@@ -530,7 +532,7 @@ class StockerBuilder(
         waitingOnCpus?.let { cpus ->
             val stale = now - waitingSince !in 0 until BUSY_REPLAN_TICKS
             if (!stale && !CraftingHelper.anyIdle(level, snapshot, cpus)) {
-                reportCraftFailure(CraftingHelper.ALL_CPUS_BUSY, now)
+                reportCraftFailure(CraftingHelper.ALL_CPUS_BUSY, now) { confirmNeed() > 0 }
                 return
             }
             waitingOnCpus = null
@@ -538,7 +540,7 @@ class StockerBuilder(
         when (CraftingHelper.cpuAvailability(level, snapshot)) {
             CraftingHelper.CpuAvailability.IDLE -> {}
             CraftingHelper.CpuAvailability.ALL_BUSY -> {
-                reportCraftFailure(CraftingHelper.ALL_CPUS_BUSY, now)
+                reportCraftFailure(CraftingHelper.ALL_CPUS_BUSY, now) { confirmNeed() > 0 }
                 return
             }
             CraftingHelper.CpuAvailability.NONE_FORMED -> {
@@ -569,6 +571,7 @@ class StockerBuilder(
             // keeps it from being planned (and thrown) again on every run.
             CraftingHelper.currentPendingJob = null
             craftBackoff.onFailure(now, intervalTicks)
+            endBusyStretch()
             throw e
         }
         val pending = CraftingHelper.currentPendingJob
@@ -613,8 +616,8 @@ class StockerBuilder(
      *  short), silenced by default. `:verbose()` opts in but rate-limits so a stuck
      *  stocker reports its block only on change or after a quiet period. Other planning
      *  failures (no CPU, no handler, buffer too small) always surface. */
-    private fun reportCraftFailure(reason: String, tick: Long) {
-        if (reason == CraftingHelper.ALL_CPUS_BUSY) noteBusyCpus(tick) else endBusyStretch()
+    private fun reportCraftFailure(reason: String, tick: Long, stillNeeded: () -> Boolean = { true }) {
+        if (reason == CraftingHelper.ALL_CPUS_BUSY) noteBusyCpus(tick, stillNeeded) else endBusyStretch()
         val transient = reason.startsWith("Missing ingredients") || reason == CraftingHelper.ALL_CPUS_BUSY
         if (transient && !verboseLogging) return
         val changed = reason != lastLoggedReason
@@ -628,12 +631,15 @@ class StockerBuilder(
 
     /** Busy CPUs are expected for a while, so they're silent by default. A stocker that
      *  has waited on them for [BUSY_NOTICE_TICKS] says so once, so it doesn't look like
-     *  it stopped working for no reason. `:verbose()` already logs every wait. */
-    private fun noteBusyCpus(tick: Long) {
+     *  it stopped working for no reason. `:verbose()` already logs every wait.
+     *  [stillNeeded] recounts the shortage live before the notice, in case the count
+     *  came from an older copy and the stock has since arrived. */
+    private fun noteBusyCpus(tick: Long, stillNeeded: () -> Boolean) {
         val since = busySince ?: tick.also { busySince = it }
         if (busyNoticeLogged || verboseLogging || tick - since < BUSY_NOTICE_TICKS) return
-        busyNoticeLogged = true
-        engine.logError(
+        if (!stillNeeded()) return endBusyStretch()
+        // Dropped by the network's error-log limit: try again on the next run.
+        busyNoticeLogged = engine.tryLogError(
             "[stocker] Waiting for a Crafting CPU for over ${BUSY_NOTICE_TICKS / 20} s: " +
                 CraftingHelper.ALL_CPUS_BUSY
         )
