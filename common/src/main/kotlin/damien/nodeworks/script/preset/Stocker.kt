@@ -226,15 +226,21 @@ class StockerBuilder(
         val targetRef = target ?: return
 
         // 1. Figure out current stock in the target, on the real stacks so a component
-        //    rule counts only its variant.
+        //    rule counts only its variant. When the filter names exact items (always the
+        //    case for `:ensure` and `:craft`), only those items' entries are counted, so a
+        //    big ME network isn't walked type by type for every stocker on every run.
+        val countItems = rules.exactItems(level.registryAccess())
         val current = when (targetRef) {
-            is CardRef.Pool -> NetworkStorageHelper.countItemsInt(level, snapshot, stackPred)
-            is CardRef.Channel -> NetworkStorageHelper
-                .countItemsInt(level, snapshot, stackPred, damien.nodeworks.network.ChannelFilter.Color(targetRef.color))
+            is CardRef.Pool -> NetworkStorageHelper.countItemsInt(level, snapshot, stackPred, items = countItems)
+            is CardRef.Channel -> NetworkStorageHelper.countItemsInt(
+                level, snapshot, stackPred, damien.nodeworks.network.ChannelFilter.Color(targetRef.color), countItems,
+            )
             is CardRef.Named -> {
                 val card = resolvedTarget as? ResolvedRef.Card ?: return
                 val storage = CardStorage.forCard(level, card.snapshot, card.faceOverride) ?: return
-                PlatformServices.storage.countStacksByPredicate(storage, stackPred)
+                val pred = stackPred
+                (if (countItems != null) PlatformServices.storage.countStacksOfItems(storage, countItems, pred)
+                    else PlatformServices.storage.countStacksByPredicate(storage, pred))
                     .coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
             }
         }

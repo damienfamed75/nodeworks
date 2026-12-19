@@ -81,15 +81,25 @@ sealed class FilterRule {
         /** Parse a filter string. [registries] is required to resolve the
          *  component patch when the string contains `[...]`. Pass a vanilla
          *  registry access from the level (`level.registryAccess()`). */
-        fun parse(filter: String, registries: HolderLookup.Provider): FilterRule {
+        fun parse(filter: String, registries: HolderLookup.Provider): FilterRule = parse(filter, registries, 0)
+
+        /** Kind sigils nest at most this deep. Deeper is never meaningful, and unbounded
+         *  recursion on a crafted string would overflow the server thread's stack. */
+        private const val MAX_SIGIL_DEPTH = 4
+
+        private fun parse(filter: String, registries: HolderLookup.Provider, depth: Int): FilterRule {
             if (filter.isEmpty()) return Any
 
             // Kind sigil. Strips and recurses on the inner string.
-            when {
-                filter.startsWith("\$item:") ->
-                    return Kinded(ResourceKind.ITEM, parse(filter.removePrefix("\$item:"), registries))
-                filter.startsWith("\$fluid:") ->
-                    return Kinded(ResourceKind.FLUID, parse(filter.removePrefix("\$fluid:"), registries))
+            val sigilKind = when {
+                filter.startsWith("\$item:") -> ResourceKind.ITEM
+                filter.startsWith("\$fluid:") -> ResourceKind.FLUID
+                else -> null
+            }
+            if (sigilKind != null) {
+                if (depth >= MAX_SIGIL_DEPTH) return Invalid(filter, "too many kind prefixes")
+                val prefix = if (sigilKind == ResourceKind.ITEM) "\$item:" else "\$fluid:"
+                return Kinded(sigilKind, parse(filter.removePrefix(prefix), registries, depth + 1))
             }
 
             if (filter == "*") return Any

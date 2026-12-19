@@ -310,6 +310,28 @@ interface StorageService {
         filter: (ItemStack) -> Boolean,
     ): Long = 0L
 
+    /** [countStacksByPredicate] for stacks of one of [items] only. A caller that knows
+     *  which items it counts (a stocker keeping one item) passes them, and a backend
+     *  with an index by item (AE2) looks at those items' entries alone instead of
+     *  testing every type the storage holds. [filter] still decides each stack. */
+    fun countStacksOfItems(
+        storage: ItemStorageHandle,
+        items: Set<net.minecraft.world.item.Item>,
+        filter: (ItemStack) -> Boolean,
+    ): Long = countStacksByPredicate(storage) { it.item in items && filter(it) }
+
+    /** Each component variant of [item] the storage holds, with its count. Like
+     *  [findAllItemInfo] for one id, but a backend indexed by item (AE2) visits only
+     *  that item's entries, and no display names are built. */
+    fun forEachVariantOf(
+        storage: ItemStorageHandle,
+        item: net.minecraft.world.item.Item,
+        visit: (DataComponentPatch, Long) -> Unit,
+    ) {
+        val id = net.minecraft.core.registries.BuiltInRegistries.ITEM.getKey(item).toString()
+        for (info in findAllItemInfo(storage) { it == id }) visit(info.componentsPatch, info.count)
+    }
+
     /** Insert an ItemStack into storage. Returns count actually inserted. */
     fun insertItemStack(storage: ItemStorageHandle, stack: net.minecraft.world.item.ItemStack): Int
 

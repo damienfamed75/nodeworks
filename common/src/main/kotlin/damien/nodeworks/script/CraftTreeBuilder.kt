@@ -732,7 +732,7 @@ object CraftTreeBuilder {
          *  million slots cost a million reference compares and no id strings. Shared storage
          *  reached through several cards counts once. */
         private fun countPlain(itemId: String): Long {
-            val item = Identifier.tryParse(itemId)?.let { BuiltInRegistries.ITEM.getValue(it) } ?: return 0L
+            val item = Identifier.tryParse(itemId)?.let { BuiltInRegistries.ITEM.getOptional(it).orElse(null) } ?: return 0L
             var total = 0L
             val seen = HashSet<net.minecraft.core.BlockPos>()
             for (card in NetworkStorageHelper.getStorageCards(snapshot)) {
@@ -740,8 +740,8 @@ object CraftTreeBuilder {
                 if (!seen.add(cap.adjacentPos)) continue
                 val storage = NetworkStorageHelper.getStorage(level, card) ?: continue
                 total += try {
-                    PlatformServices.storage.countStacksByPredicate(storage) {
-                        it.item === item && damien.nodeworks.script.BufferKey.isPlainOrWorn(it)
+                    PlatformServices.storage.countStacksOfItems(storage, setOf(item)) {
+                        damien.nodeworks.script.BufferKey.isPlainOrWorn(it)
                     }
                 } catch (_: Exception) { 0L }
             }
@@ -757,18 +757,23 @@ object CraftTreeBuilder {
         itemId: String,
     ): Map<String, Pair<net.minecraft.core.component.DataComponentPatch, Long>> {
         val byHash = LinkedHashMap<String, Pair<net.minecraft.core.component.DataComponentPatch, Long>>()
+        // An id the registry doesn't know is in no storage.
+        val item = Identifier.tryParse(itemId)?.let { BuiltInRegistries.ITEM.getOptional(it).orElse(null) } ?: return byHash
         val seen = HashSet<net.minecraft.core.BlockPos>()
         for (card in NetworkStorageHelper.getStorageCards(snapshot)) {
             val cap = card.capability as? damien.nodeworks.card.StorageSideCapability ?: continue
             if (!seen.add(cap.adjacentPos)) continue
             val storage = NetworkStorageHelper.getStorage(level, card) ?: continue
-            val infos = try {
-                PlatformServices.storage.findAllItemInfo(storage) { it == itemId }
+            // Gathered per storage first, so a storage that throws part way adds nothing,
+            // as before.
+            val found = ArrayList<Pair<net.minecraft.core.component.DataComponentPatch, Long>>()
+            try {
+                PlatformServices.storage.forEachVariantOf(storage, item) { patch, count -> found += patch to count }
             } catch (_: Exception) { continue }
-            for (info in infos) {
-                val hash = damien.nodeworks.script.BufferKey.componentsHash(info.componentsPatch)
+            for ((patch, count) in found) {
+                val hash = damien.nodeworks.script.BufferKey.componentsHash(patch)
                 val prev = byHash[hash]
-                byHash[hash] = (prev?.first ?: info.componentsPatch) to ((prev?.second ?: 0L) + info.count)
+                byHash[hash] = (prev?.first ?: patch) to ((prev?.second ?: 0L) + count)
             }
         }
         return byHash
