@@ -124,6 +124,23 @@ object CraftingHelper {
         }
     }
 
+    /** After a [craft] that failed with [ALL_CPUS_BUSY]: the CPUs that could fit it but
+     *  were busy. Empty otherwise. */
+    var lastBusyFittingCpus: List<BlockPos> = emptyList()
+        private set
+
+    /** Whether any CPU at [positions] that is still on [snapshot]'s network is formed and
+     *  idle. Cheap, builds no craft tree. Positions off the network or in unloaded chunks
+     *  don't count, and are never looked up, since that would load their chunk. */
+    fun anyIdle(level: ServerLevel, snapshot: NetworkSnapshot, positions: List<BlockPos>): Boolean {
+        val onNetwork = snapshot.cpus.mapTo(HashSet()) { it.pos }
+        return positions.any { pos ->
+            if (pos !in onNetwork || !level.isLoaded(pos)) return@any false
+            val cpu = level.getBlockEntity(pos) as? CraftingCoreBlockEntity
+            cpu != null && cpu.isFormed && cpu.scheduler.isIdle
+        }
+    }
+
     /** Last-craft error reason, player-facing. */
     var lastFailReason: String? = null
         private set
@@ -193,6 +210,7 @@ object CraftingHelper {
         requesterPos: BlockPos? = null,
     ): CraftResult? {
         lastFailReason = null
+        lastBusyFittingCpus = emptyList()
         currentPendingJob = null
         currentPlan = null
 
@@ -268,6 +286,32 @@ object CraftingHelper {
         )
     }
 
+    /** Message [selectFeasibleCpu] gives when every CPU that fits the craft is busy. */
+    const val ALL_CPUS_BUSY = "All Crafting CPUs that can fit this craft are busy. Wait for one to finish or add more CPUs."
+
+    /** Whether a craft on [snapshot]'s network could start right now, whatever its tree. */
+    enum class CpuAvailability { IDLE, ALL_BUSY, NONE_FORMED }
+
+    /** Cheap check before planning: it reads each CPU's live scheduler state and builds
+     *  no craft tree. Callers that retry on their own (the stocker) use it to skip
+     *  planning a craft that can't start anyway. CPUs in unloaded chunks don't count. */
+    fun cpuAvailability(level: ServerLevel, snapshot: NetworkSnapshot): CpuAvailability {
+        var anyFormed = false
+        for (cpuSnap in snapshot.cpus) {
+            if (!level.isLoaded(cpuSnap.pos)) continue
+            val cpu = level.getBlockEntity(cpuSnap.pos) as? CraftingCoreBlockEntity ?: continue
+            if (!cpu.isFormed) continue
+            anyFormed = true
+            if (cpu.scheduler.isIdle) return CpuAvailability.IDLE
+        }
+        return if (anyFormed) CpuAvailability.ALL_BUSY else CpuAvailability.NONE_FORMED
+    }
+
+    /** Message for [CpuAvailability.NONE_FORMED]. */
+    fun noFormedCpuReason(snapshot: NetworkSnapshot): String =
+        if (snapshot.cpus.isEmpty()) "No Crafting CPU on the network."
+        else "No formed Crafting CPU on the network. A CPU needs at least one Buffer block."
+
     // =====================================================================
     // CPU selection, feasibility-aware across the entire network
     // =====================================================================
@@ -297,7 +341,7 @@ object CraftingHelper {
         val ordered = cpuSnaps.sortedByDescending { it.bufferCapacity }
 
         var bestInfeasibleReason: String? = null
-        var feasibleButBusy = false
+        val busyFitting = ArrayList<BlockPos>()
         // The tree is the same for every CPU, walk it once and compare per CPU.
         val analysis = CpuFeasibility.analyze(tree)
 
@@ -314,11 +358,13 @@ object CraftingHelper {
             // Live check against the scheduler, snapshot's isBusy may be stale for
             // crafts submitted between snapshot build and this check.
             if (cpu.scheduler.isIdle) return cpu
-            feasibleButBusy = true
+            busyFitting.add(cpu.blockPos)
         }
+        val feasibleButBusy = busyFitting.isNotEmpty()
+        if (feasibleButBusy) lastBusyFittingCpus = busyFitting
 
         lastFailReason = when {
-            feasibleButBusy -> "All Crafting CPUs that can fit this craft are busy. Wait for one to finish or add more CPUs."
+            feasibleButBusy -> ALL_CPUS_BUSY
             bestInfeasibleReason != null -> bestInfeasibleReason
             else -> "No Crafting CPU on the network has enough buffer capacity."
         }

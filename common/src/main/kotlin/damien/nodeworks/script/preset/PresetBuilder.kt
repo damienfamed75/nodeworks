@@ -100,12 +100,17 @@ abstract class PresetBuilder<TSelf : PresetBuilder<TSelf>>(
      *  snapshot when this is called, the base class updates it afterwards. */
     protected open fun onSnapshotChanged(snapshot: NetworkSnapshot) {}
 
+    /** Called when the preset starts or its interval changes, for state that is timed in
+     *  runs (the stocker's craft retry wait). */
+    protected open fun onScheduleChanged() {}
+
     @Suppress("UNCHECKED_CAST")
     protected fun self(): TSelf = this as TSelf
 
     fun every(ticks: Int): TSelf {
         require(ticks >= 1) { "$presetName:every(ticks) requires ticks >= 1" }
         intervalTicks = ticks
+        onScheduleChanged()
         if (isRunningFlag) {
             cancelTask()
             scheduleTask()
@@ -120,6 +125,7 @@ abstract class PresetBuilder<TSelf : PresetBuilder<TSelf>>(
     fun start(): TSelf {
         if (isRunningFlag) return self()
         validate()
+        onScheduleChanged()
         scheduleTask()
         isRunningFlag = true
         return self()
