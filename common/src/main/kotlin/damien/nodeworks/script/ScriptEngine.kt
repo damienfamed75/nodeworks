@@ -49,17 +49,22 @@ class ScriptEngine(
      *  buffer to nearby players), so binding the cap to the terminal-source
      *  granularity rather than the network granularity would let a player
      *  multiply the cap by spreading bad scripts across N terminals. */
-    private val logCallback: (String, Boolean) -> Unit = { msg, isError ->
+    private val logCallback: (String, Boolean) -> Boolean = { msg, isError ->
         if (isError) {
             val tick = PlatformServices.modState.tickCount
             val budget = NetworkRateLimits.forNetwork(currentSnapshot()?.controller?.networkId)
             if (budget.tryConsumeErrorLog(tick)) {
                 rawLogCallback(msg, true)
-            } else if (budget.warnOnce(NetworkBudget.WARN_ERROR_LOG)) {
-                rawLogCallback("[error log rate-limited this tick on this network, further errors dropped]", true)
+                true
+            } else {
+                if (budget.warnOnce(NetworkBudget.WARN_ERROR_LOG)) {
+                    rawLogCallback("[error log rate-limited this tick on this network, further errors dropped]", true)
+                }
+                false
             }
         } else {
             rawLogCallback(msg, false)
+            true
         }
     }
 
@@ -256,7 +261,10 @@ class ScriptEngine(
 
     /** Log an error through the terminal's log callback. Presets use this when
      *  a tick throws so the player sees the error without the preset unscheduling. */
-    internal fun logError(msg: String) = logCallback(msg, true)
+    internal fun logError(msg: String) { logCallback(msg, true) }
+
+    /** [logError], returning false when the network's error-log limit dropped it this tick. */
+    internal fun tryLogError(msg: String): Boolean = logCallback(msg, true)
 
     private val lastReportTick = HashMap<String, Long>()
 
