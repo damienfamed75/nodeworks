@@ -85,16 +85,19 @@ class MultiProcessingHandlerScreen(
         private const val CHECK_PAD = 3
 
         private const val FOOTER_Y = LIST_Y + LIST_H + 4
-        /** The toggles' labels line, the toggle row, then the channel row beneath. */
-        private const val TOGGLE_ROW_Y = FOOTER_Y + 9 + 2
-        private const val CHANNEL_ROW_Y = TOGGLE_ROW_Y + 16 + 4
-        private const val FOOTER_H = CHANNEL_ROW_Y + 16 - FOOTER_Y
+        /**
+         * Two rows: In beside Parallel on top, Out beside Distributed below, with the help
+         * button at the end of the bottom row.
+         */
+        private const val TOP_ROW_Y = FOOTER_Y
+        private const val BOTTOM_ROW_Y = TOP_ROW_Y + 16 + 4
+        private const val FOOTER_H = BOTTOM_ROW_Y + 16 - FOOTER_Y
         private const val BUTTON_SIZE = 14
         /** The Processing Set editor's toggle, same slices and size. */
         private const val TOGGLE_W = 48
         private const val TOGGLE_H = 16
-        /** Room between the two toggles for "Distributed", which is wider than a toggle. */
-        private const val TOGGLE_GAP = 16
+        /** Space between a label and its control, and between the toggles and the help button. */
+        private const val LABEL_GAP = 4
         private const val IMAGE_H = FOOTER_Y + FOOTER_H + OUTER_PAD
 
         private const val LABEL_GRAY = 0xFFAAAAAA.toInt()
@@ -158,10 +161,11 @@ class MultiProcessingHandlerScreen(
         addRenderableWidget(searchBox)
 
         val be = entity()
-        val pickerY = topPos + CHANNEL_ROW_Y
+        // Both swatches line up after the wider of the two labels.
+        val pickerX = leftPos + OUTER_PAD + maxOf(font.width("In"), font.width("Out")) + LABEL_GAP
         val input = ChannelPickerWidget(
-            x = leftPos + OUTER_PAD + font.width("In") + 4,
-            y = pickerY,
+            x = pickerX,
+            y = topPos + TOP_ROW_Y,
             initialColor = be?.inputChannel ?: DyeColor.BLUE,
             tooltipFormatter = { c -> "Inputs go to ${pretty(c)} Storage Cards" },
             onChange = { color ->
@@ -176,8 +180,8 @@ class MultiProcessingHandlerScreen(
         addRenderableWidget(input)
 
         val output = ChannelPickerWidget(
-            x = input.x + ChannelPickerWidget.SWATCH + 12 + font.width("Out") + 4,
-            y = pickerY,
+            x = pickerX,
+            y = topPos + BOTTOM_ROW_Y,
             initialColor = be?.outputChannel ?: DyeColor.RED,
             tooltipFormatter = { c -> "Outputs come from ${pretty(c)} Storage Cards" },
             onChange = { color ->
@@ -614,13 +618,11 @@ class MultiProcessingHandlerScreen(
     }
 
     private fun drawFooter(graphics: GuiGraphicsExtractor, mouseX: Int, mouseY: Int) {
-        val rowY = topPos + CHANNEL_ROW_Y
-        val textY = rowY + (TOGGLE_H - font.lineHeight) / 2 + 1
-        graphics.drawString(font, "In", leftPos + OUTER_PAD, textY, LABEL_GRAY)
-        inputPicker?.let { graphics.drawString(font, "Out", it.x + ChannelPickerWidget.SWATCH + 12, textY, LABEL_GRAY) }
+        graphics.drawString(font, "In", leftPos + OUTER_PAD, rowTextY(TOP_ROW_Y), LABEL_GRAY)
+        graphics.drawString(font, "Out", leftPos + OUTER_PAD, rowTextY(BOTTOM_ROW_Y), LABEL_GRAY)
 
-        // Parallel and Distributed toggles with their labels above, the Processing Set
-        // editor's control.
+        // Parallel above Distributed, each label right-aligned before its toggle (the
+        // Processing Set editor's control).
         val be = entity()
         drawToggle(
             graphics, mouseX, mouseY, parallelToggleBounds(), "Parallel", be?.parallel == true,
@@ -645,27 +647,26 @@ class MultiProcessingHandlerScreen(
         label: String, on: Boolean, onTip: String, offTip: String,
     ) {
         val (tx, ty, tw, th) = bounds.toList()
-        graphics.drawString(font, label, tx + (tw - font.width(label)) / 2, topPos + FOOTER_Y, LABEL_GRAY)
+        graphics.drawString(font, label, tx - LABEL_GAP - font.width(label), ty + (th - font.lineHeight) / 2 + 1, LABEL_GRAY)
         (if (on) NineSlice.TOGGLE_ACTIVE else NineSlice.TOGGLE_INACTIVE).draw(graphics, tx, ty, tw, th)
         if (mouseX in tx until tx + tw && mouseY in ty until ty + th) queueTooltip(mouseX, mouseY, if (on) onTip else offTip)
     }
 
+    private fun rowTextY(rowY: Int): Int = topPos + rowY + (TOGGLE_H - font.lineHeight) / 2 + 1
+
+    /** At the right edge, centred on the bottom row like the Out swatch and Distributed toggle. */
     private fun helpButtonBounds(): IntArray {
         val x = leftPos + IMAGE_W - OUTER_PAD - BUTTON_SIZE
-        val y = topPos + CHANNEL_ROW_Y + (TOGGLE_H - BUTTON_SIZE) / 2
+        val y = topPos + BOTTOM_ROW_Y + (TOGGLE_H - BUTTON_SIZE) / 2
         return intArrayOf(x, y, BUTTON_SIZE, BUTTON_SIZE)
     }
 
-    /** The two toggles sit centred in the footer, Parallel then Distributed. */
-    private fun parallelToggleBounds(): IntArray {
-        val x = leftPos + (IMAGE_W - TOGGLE_W * 2 - TOGGLE_GAP) / 2
-        return intArrayOf(x, topPos + TOGGLE_ROW_Y, TOGGLE_W, TOGGLE_H)
-    }
+    /** The toggles stack in one column that ends just before the help button. */
+    private fun toggleX(): Int = leftPos + IMAGE_W - OUTER_PAD - BUTTON_SIZE - LABEL_GAP - TOGGLE_W
 
-    private fun distributedToggleBounds(): IntArray {
-        val x = leftPos + (IMAGE_W - TOGGLE_W * 2 - TOGGLE_GAP) / 2 + TOGGLE_W + TOGGLE_GAP
-        return intArrayOf(x, topPos + TOGGLE_ROW_Y, TOGGLE_W, TOGGLE_H)
-    }
+    private fun parallelToggleBounds(): IntArray = intArrayOf(toggleX(), topPos + TOP_ROW_Y, TOGGLE_W, TOGGLE_H)
+
+    private fun distributedToggleBounds(): IntArray = intArrayOf(toggleX(), topPos + BOTTOM_ROW_Y, TOGGLE_W, TOGGLE_H)
 
     // ---- Input ----
 
