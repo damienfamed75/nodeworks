@@ -1304,13 +1304,14 @@ class Nodeworks(modBus: IEventBus, container: ModContainer) {
 
     private fun onServerStopping(event: net.neoforged.neoforge.event.server.ServerStoppingEvent) {
         damien.nodeworks.script.ResumeScheduler.onServerStop()
-        damien.nodeworks.platform.PlatformServices.storage.clearAgedCopies()
         // Drop the block-handler index. Entries are repopulated on chunk
         // load via ProcessingHandlerBlockEntity.setLevel, so a fresh index
         // is the right starting state for the next world load.
         damien.nodeworks.script.cpu.BlockHandlerRegistry.reset()
         damien.nodeworks.script.cpu.HandlerReservations.reset()
         damien.nodeworks.script.CraftingHelper.clearActiveSerialJobs()
+        // Shared stock copies belong to this world's storages.
+        damien.nodeworks.platform.PlatformServices.storage.clearAgedCopies()
         // Drop cached SavedData handles, a restart in the same JVM (integrated server quit+rejoin)
         // must re-resolve them against the freshly loaded level.dataStorage.
         damien.nodeworks.network.NodeConnectionHelper.clearServerCaches()
