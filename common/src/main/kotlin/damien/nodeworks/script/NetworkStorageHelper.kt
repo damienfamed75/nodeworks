@@ -73,6 +73,12 @@ object NetworkStorageHelper {
         /** When set, only stacks of these items can pass [predicate], so storage
          *  indexed by item counts just their entries. */
         items: Set<net.minecraft.world.item.Item>? = null,
+        /** With [items]: how old a copy of a storage's contents may answer, see
+         *  [PlatformServices.storage]'s countStacksOfItems. */
+        maxAgeTicks: Long? = null,
+        /** When set, each storage that answered from a copy made on an earlier tick is
+         *  added here with its answer (see StorageService.countStock). */
+        agedParts: MutableList<Pair<ItemStorageHandle, Long>>? = null,
     ): Long {
         var total = 0L
         val visited = HashSet<BlockPos>()
@@ -81,8 +87,11 @@ object NetworkStorageHelper {
             val cap = card.capability as? StorageSideCapability ?: continue
             if (!visited.add(cap.adjacentPos)) continue
             val storage = getStorage(level, card) ?: continue
-            total += if (items != null) PlatformServices.storage.countStacksOfItems(storage, items, predicate)
-                else PlatformServices.storage.countStacksByPredicate(storage, predicate)
+            total += if (items != null) {
+                val answer = PlatformServices.storage.countStock(storage, items, maxAgeTicks, predicate)
+                if (agedParts != null && answer.fromCopy) agedParts.add(storage to answer.count)
+                answer.count
+            } else PlatformServices.storage.countStacksByPredicate(storage, predicate)
         }
         return total
     }
@@ -93,7 +102,8 @@ object NetworkStorageHelper {
         predicate: (net.minecraft.world.item.ItemStack) -> Boolean,
         channel: ChannelFilter = ChannelFilter.All,
         items: Set<net.minecraft.world.item.Item>? = null,
-    ): Int = countItems(level, snapshot, predicate, channel, items)
+        maxAgeTicks: Long? = null,
+    ): Int = countItems(level, snapshot, predicate, channel, items, maxAgeTicks)
         .coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
 
     /** Int-saturating [countItems]. Modded storage can report counts past

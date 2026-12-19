@@ -141,15 +141,25 @@ class CompositeStorageService(private val base: NeoForgeStorageService) : Storag
         return if (a != null) Ae2Storage.countStacksByPredicate(a, filter) else base.countStacksByPredicate(storage, filter)
     }
 
+    override fun tickAgedCopies() {
+        base.tickAgedCopies()
+        if (Ae2Compat.isLoaded) Ae2Storage.tickAgedCopies()
+    }
+
+    override fun clearAgedCopies() {
+        base.clearAgedCopies()
+        if (Ae2Compat.isLoaded) Ae2Storage.clearAgedCopies()
+    }
+
     override fun forEachVariantOf(storage: ItemStorageHandle, item: Item, visit: (net.minecraft.core.component.DataComponentPatch, Long) -> Unit) {
         val a = ae2(storage)
         if (a != null) Ae2Storage.forEachVariantOf(a, item, visit) else base.forEachVariantOf(storage, item, visit)
     }
 
-    override fun countStacksOfItems(storage: ItemStorageHandle, items: Set<Item>, filter: (ItemStack) -> Boolean): Long {
+    override fun countStock(storage: ItemStorageHandle, items: Set<Item>, maxAgeTicks: Long?, filter: (ItemStack) -> Boolean): damien.nodeworks.platform.StockCount {
         val a = ae2(storage)
-        return if (a != null) Ae2Storage.countStacksOfItems(a, items, filter)
-            else base.countStacksOfItems(storage, items, filter)
+        return if (a != null) Ae2Storage.countStock(a, items, maxAgeTicks, filter)
+            else base.countStock(storage, items, maxAgeTicks, filter)
     }
 
     override fun insertItemStack(storage: ItemStorageHandle, stack: ItemStack): Int {

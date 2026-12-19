@@ -33,7 +33,14 @@ import java.util.IdentityHashMap
  *  unconfigured ME Interface exposes. AE2 keeps counts aggregated per key, so every
  *  operation here is O(distinct types) with no slot iteration at all. [grid] is the
  *  owning network when the block is a grid node, used to read its inventory cache. */
-class Ae2ItemStorageHandle(val me: MEStorage, val grid: IStorageService?) : ItemStorageHandle
+class Ae2ItemStorageHandle(
+    val me: MEStorage,
+    val grid: IStorageService?,
+    /** Where the handle was resolved, read only when a shared stock copy is used. */
+    val level: ServerLevel? = null,
+    val pos: BlockPos? = null,
+    val face: Direction? = null,
+) : ItemStorageHandle
 
 /** Fluid view of the same network. One [MEStorage] holds both, keys are filtered by type. */
 class Ae2FluidStorageHandle(val me: MEStorage, val grid: IStorageService?) : FluidStorageHandle
@@ -49,7 +56,7 @@ object Ae2Storage {
 
     fun getItemStorage(level: ServerLevel, pos: BlockPos, face: Direction): ItemStorageHandle? {
         val me = level.getCapability(AECapabilities.ME_STORAGE, pos, face) ?: return null
-        return Ae2ItemStorageHandle(me, gridStorage(level, pos, face))
+        return Ae2ItemStorageHandle(me, gridStorage(level, pos, face), level, pos.immutable(), face)
     }
 
     fun getFluidStorage(level: ServerLevel, pos: BlockPos, face: Direction): FluidStorageHandle? {
@@ -100,6 +107,14 @@ object Ae2Storage {
      *  counter is never disturbed by a rehash. */
     private fun noteChange(me: MEStorage, key: AEKey, delta: Long) {
         if (delta == 0L) return
+        // Our own moves show in the aged copy at once, so a stocker reading it sees what
+        // its crafts just delivered and doesn't order the same batch again.
+        aged[me]?.let { copy ->
+            // An expired copy is dropped rather than kept up, or a grid nobody reads aged
+            // any more would collect every key moved through it.
+            val age = PlatformServices.modState.tickCount - copy.tick
+            if (age in 0..copy.maxAge) copy.counter.add(key, delta) else aged.remove(me)
+        }
         rollTick()
         mutated.add(me)
         val snap = snapshots[me] ?: return
@@ -112,6 +127,100 @@ object Ae2Storage {
         copy.add(key, delta)
         snapshots[me] = copy
         owned.add(me)
+    }
+
+    // ---- aged copies ----
+    // With exact stocker counts off, stockers read a copy of each ME inventory that may be
+    // a few ticks old, shared by all of them. AE2 marks its inventory view stale every
+    // tick and rebuilds it from every cell on the next read, so stockers spread over every
+    // tick would otherwise pay that rebuild on every tick. This copy is for AE2 storage
+    // only (exactStockerCounts); other storages have their own in NeoForgeStorageService
+    // (exactStockerCountsOtherStorages).
+
+    // The copy is kept per MEStorage object, which [noteChange] also sees. That object is
+    // stable for the blocks AE2 itself exposes it on (checked in AE2 26.1.13): an ME
+    // Interface (block or part) hands out its grid's NetworkStorage, or its own local
+    // inventory once configured, both fields, and a Condenser a field too. An ME Chest
+    // wraps its cell in a new SupplierStorage on every capability lookup, so a copy of it
+    // would never be found again and each count would copy the whole cell: it is always
+    // counted live. Other mods' blocks are checked as they are used, see [unstableAt].
+
+    /** [maxAge] is how long this copy is kept: the configured age, or more if a reader
+     *  asked for more while it lived. */
+    private class Aged(val counter: KeyCounter, val tick: Long, var maxAge: Long)
+
+    /** Weak keys, so the copy of a grid that is gone is dropped with it. */
+    private val aged = java.util.WeakHashMap<MEStorage, Aged>()
+
+    private data class Where(val dimension: net.minecraft.resources.ResourceKey<net.minecraft.world.level.Level>, val pos: BlockPos, val face: Direction)
+
+    /** The storage object each position last made a copy for. */
+    private val lastCopiedAt = HashMap<Where, java.lang.ref.WeakReference<MEStorage>>()
+
+    /** Positions that handed out a different storage object while the copy of the last one
+     *  was still alive, a block that wraps its storage anew on each lookup, with the tick
+     *  that was seen. They are counted live for [UNSTABLE_TICKS], so a network that merely
+     *  changed (an interface moved to another grid) gets its copies back later. */
+    private val unstableAt = HashMap<Where, Long>()
+    private const val UNSTABLE_TICKS = 6000L
+
+    /** Drops copies past their age, even when nothing reads or writes the grid any more,
+     *  and the bookkeeping of positions whose copy is gone. */
+    fun tickAgedCopies() {
+        val now = PlatformServices.modState.tickCount
+        if (aged.isNotEmpty()) aged.values.removeIf { now - it.tick !in 0..it.maxAge }
+        if (lastCopiedAt.isNotEmpty()) lastCopiedAt.values.removeIf { ref -> ref.get()?.let { it !in aged } ?: true }
+        if (unstableAt.isNotEmpty()) unstableAt.values.removeIf { now - it !in 0 until UNSTABLE_TICKS }
+    }
+
+    fun clearAgedCopies() {
+        aged.clear()
+        lastCopiedAt.clear()
+        unstableAt.clear()
+    }
+
+    /** A copy of [h]'s storage at most [maxAgeTicks] old, and whether it was made on an
+     *  earlier tick, or null when [h]'s storage gets no copy and is counted live. The copy
+     *  is ours, private, and only read through lookups, so [noteChange] may add to it in
+     *  place: Nodeworks' own moves show in it, which is why one made this tick counts as
+     *  live. */
+    private fun agedSnapshot(h: Ae2ItemStorageHandle, maxAgeTicks: Long): Pair<KeyCounter, Boolean>? {
+        val me = h.me
+        if (me is appeng.api.storage.SupplierStorage) return null
+        val now = PlatformServices.modState.tickCount
+        val maxAge = maxAgeTicks.coerceAtLeast(0L)
+        aged[me]?.let {
+            if (now - it.tick in 0..maxAge) {
+                if (maxAge > it.maxAge) it.maxAge = maxAge
+                return it.counter to (it.tick != now)
+            }
+        }
+        // A storage reached through the grid's own inventory is the grid's NetworkStorage,
+        // stable as long as the grid. Anything else is checked against what its position
+        // handed out last time.
+        val level = h.level
+        val pos = h.pos
+        val face = h.face
+        if (!(h.grid != null && h.grid.inventory === me)) {
+            if (level == null || pos == null || face == null) return null
+            val where = Where(level.dimension(), pos, face)
+            if (where in unstableAt) return null
+            val last = lastCopiedAt[where]?.get()
+            if (last != null && last !== me && aged[last]?.let { now - it.tick in 0..it.maxAge } == true) {
+                aged.remove(last)
+                lastCopiedAt.remove(where)
+                unstableAt[where] = now
+                return null
+            }
+            lastCopiedAt[where] = java.lang.ref.WeakReference(me)
+        }
+        val copy = KeyCounter()
+        copy.addAll(snapshot(me, h.grid))
+        // A reader asking for a fresh answer (age 0, after its craft finished) still leaves
+        // a copy the others may use for the configured age.
+        val keep = maxOf(maxAge, damien.nodeworks.script.ServerPolicy.current.stockerCountMaxAgeTicks.toLong())
+        aged[me] = Aged(copy, now, keep)
+        return copy to false
     }
 
     private fun idOf(key: AEKey): String = key.id.toString()
@@ -322,8 +431,12 @@ object Ae2Storage {
 
     /** [countStacksByPredicate] over [items] only: AE2 indexes its counter by item, so
      *  each item's variants are found without walking every other type. */
-    fun countStacksOfItems(h: Ae2ItemStorageHandle, items: Set<Item>, filter: (ItemStack) -> Boolean): Long {
-        val snap = snapshot(h.me, h.grid)
+    fun countStock(h: Ae2ItemStorageHandle, items: Set<Item>, maxAgeTicks: Long?, filter: (ItemStack) -> Boolean): damien.nodeworks.platform.StockCount {
+        // exactStockerCounts is the AE2 switch, the caller may pass an age for the sake of
+        // other storages (exactStockerCountsOtherStorages).
+        val agedCopy = if (maxAgeTicks != null && !damien.nodeworks.script.ServerPolicy.current.exactStockerCounts)
+            agedSnapshot(h, maxAgeTicks) else null
+        val snap = agedCopy?.first ?: snapshot(h.me, h.grid)
         var total = 0L
         // Items whose key can't be built from their default stack (a mod returning an
         // empty or different stack there) are counted by a full walk instead.
@@ -347,7 +460,7 @@ object Ae2Storage {
                 if (entry.longValue > 0L && key.item in rest && filter(key.readOnlyStack)) total += entry.longValue
             }
         }
-        return total
+        return damien.nodeworks.platform.StockCount(total, fromCopy = agedCopy?.second ?: false)
     }
 
     /** What an extract of [maxCount] matching items would return, one stack per key with

@@ -1239,6 +1239,7 @@ class Nodeworks(modBus: IEventBus, container: ModContainer) {
             cache.tick()
         }
         damien.nodeworks.script.NetworkInventoryCache.evictOrphans(tickCount.toLong())
+        damien.nodeworks.platform.PlatformServices.storage.tickAgedCopies()
         damien.nodeworks.script.NetworkRateLimits.evictIdle(tickCount.toLong())
         // One slice of the variant hash memo's sweep, so it progresses on a quiet network
         // and never has to walk the whole memo in one go.
@@ -1312,6 +1313,8 @@ class Nodeworks(modBus: IEventBus, container: ModContainer) {
         damien.nodeworks.script.cpu.BlockHandlerRegistry.reset()
         damien.nodeworks.script.cpu.HandlerReservations.reset()
         damien.nodeworks.script.CraftingHelper.clearActiveSerialJobs()
+        // Shared stock copies belong to this world's storages.
+        damien.nodeworks.platform.PlatformServices.storage.clearAgedCopies()
         // Drop cached SavedData handles, a restart in the same JVM (integrated server quit+rejoin)
         // must re-resolve them against the freshly loaded level.dataStorage.
         damien.nodeworks.network.NodeConnectionHelper.clearServerCaches()

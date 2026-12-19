@@ -313,12 +313,31 @@ interface StorageService {
     /** [countStacksByPredicate] for stacks of one of [items] only. A caller that knows
      *  which items it counts (a stocker keeping one item) passes them, and a backend
      *  with an index by item (AE2) looks at those items' entries alone instead of
-     *  testing every type the storage holds. [filter] still decides each stack. */
+     *  testing every type the storage holds. [filter] still decides each stack. Live. */
     fun countStacksOfItems(
         storage: ItemStorageHandle,
         items: Set<net.minecraft.world.item.Item>,
         filter: (ItemStack) -> Boolean,
-    ): Long = countStacksByPredicate(storage) { it.item in items && filter(it) }
+    ): Long = countStock(storage, items, null, filter).count
+
+    /** [countStacksOfItems], but a non-null [maxAgeTicks] lets a backend answer from a
+     *  shared copy of the storage's contents up to that many ticks old, 0 meaning a copy
+     *  made this tick (see [damien.nodeworks.script.ServerSafetySettings.exactStockerCounts]).
+     *  null counts live. The AE2 backend keeps such a copy when exactStockerCounts is off,
+     *  the NeoForge one when exactStockerCountsOtherStorages is off. The answer says
+     *  whether it came from such a copy, so the caller knows to count live before acting. */
+    fun countStock(
+        storage: ItemStorageHandle,
+        items: Set<net.minecraft.world.item.Item>,
+        maxAgeTicks: Long?,
+        filter: (ItemStack) -> Boolean,
+    ): StockCount = StockCount(countStacksByPredicate(storage) { it.item in items && filter(it) }, fromCopy = false)
+
+    /** Once per server tick: drop shared stock copies nobody read within their age. */
+    fun tickAgedCopies() {}
+
+    /** Drop every shared stock copy (server stopping). */
+    fun clearAgedCopies() {}
 
     /** Each component variant of [item] the storage holds, with its count. Like
      *  [findAllItemInfo] for one id, but a backend indexed by item (AE2) visits only
@@ -822,3 +841,8 @@ interface ModStateService {
     /** Get the ScriptEngine at a specific terminal position, or null. */
     fun getScriptEngine(level: ServerLevel, pos: BlockPos): Any? = null
 }
+
+/** A [StorageService.countStock] answer. [fromCopy] is true when it was read from a shared
+ *  copy that may miss changes since the copy was made (Nodeworks' own moves included for
+ *  non-AE2 storage), false when it was counted live. */
+class StockCount(val count: Long, val fromCopy: Boolean)
