@@ -11,6 +11,10 @@ neoForge {
     // Without this the Kotlin compiler refuses the references even though they
     // resolve fine in-game.
     accessTransformers.from(rootProject.file("neoforge/src/main/resources/META-INF/accesstransformer.cfg"))
+
+    // Minecraft classes on the unit-test classpath too, so tests can call parsers that
+    // take vanilla types (FilterRule.parse) without a running game.
+    addModdingDependenciesTo(sourceSets.test.get())
 }
 
 repositories {

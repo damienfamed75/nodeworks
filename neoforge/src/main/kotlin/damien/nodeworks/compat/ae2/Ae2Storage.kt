@@ -8,6 +8,7 @@ import appeng.api.stacks.AEFluidKey
 import appeng.api.stacks.AEItemKey
 import appeng.api.stacks.AEKey
 import appeng.api.stacks.KeyCounter
+import appeng.api.config.FuzzyMode
 import appeng.api.storage.MEStorage
 import damien.nodeworks.platform.EntrySnapshot
 import damien.nodeworks.platform.FluidInfo
@@ -124,6 +125,15 @@ object Ae2Storage {
             val key = entry.key as? AEItemKey ?: continue
             if (entry.longValue <= 0L) continue
             if (filter(idOf(key))) visit(key, entry.longValue)
+        }
+    }
+
+    /** [forEachItem] without an id filter, so no id string is built for each type. */
+    private inline fun forEachItemKey(h: Ae2ItemStorageHandle, visit: (AEItemKey, Long) -> Unit) {
+        for (entry in snapshot(h.me, h.grid)) {
+            val key = entry.key as? AEItemKey ?: continue
+            if (entry.longValue <= 0L) continue
+            visit(key, entry.longValue)
         }
     }
 
@@ -268,7 +278,7 @@ object Ae2Storage {
         val out = ArrayList<ItemStack>()
         var remaining = maxCount
         if (cursor == null) {
-            forEachItem(h, { true }) { key, available ->
+            forEachItemKey(h) { key, available ->
                 if (remaining <= 0L || out.size >= MAX_STACKS_PER_EXTRACT) return out
                 if (filter(key.readOnlyStack)) {
                     remaining -= extractStacks(h.me, key, minOf(remaining, available), MAX_STACKS_PER_EXTRACT - out.size, out)
@@ -291,7 +301,52 @@ object Ae2Storage {
 
     fun countStacksByPredicate(h: Ae2ItemStorageHandle, filter: (ItemStack) -> Boolean): Long {
         var total = 0L
-        forEachItem(h, { true }) { key, n -> if (filter(key.readOnlyStack)) total += n }
+        forEachItemKey(h) { key, n -> if (filter(key.readOnlyStack)) total += n }
+        return total
+    }
+
+    /** Each variant of [item] with its count, through the counter's per-item index. */
+    fun forEachVariantOf(h: Ae2ItemStorageHandle, item: Item, visit: (net.minecraft.core.component.DataComponentPatch, Long) -> Unit) {
+        val probe = AEItemKey.of(item)
+        if (probe == null || probe.item !== item) {
+            // No key from the default stack, see [countStacksOfItems].
+            forEachItemKey(h) { key, n -> if (key.item === item) visit(key.readOnlyStack.componentsPatch, n) }
+            return
+        }
+        for (entry in snapshot(h.me, h.grid).findFuzzy(probe, FuzzyMode.IGNORE_ALL)) {
+            val key = entry.key as? AEItemKey ?: continue
+            if (key.item !== item || entry.longValue <= 0L) continue
+            visit(key.readOnlyStack.componentsPatch, entry.longValue)
+        }
+    }
+
+    /** [countStacksByPredicate] over [items] only: AE2 indexes its counter by item, so
+     *  each item's variants are found without walking every other type. */
+    fun countStacksOfItems(h: Ae2ItemStorageHandle, items: Set<Item>, filter: (ItemStack) -> Boolean): Long {
+        val snap = snapshot(h.me, h.grid)
+        var total = 0L
+        // Items whose key can't be built from their default stack (a mod returning an
+        // empty or different stack there) are counted by a full walk instead.
+        var unindexed: MutableSet<Item>? = null
+        for (item in items) {
+            val probe = AEItemKey.of(item)
+            if (probe == null || probe.item !== item) {
+                (unindexed ?: HashSet<Item>().also { unindexed = it }).add(item)
+                continue
+            }
+            for (entry in snap.findFuzzy(probe, FuzzyMode.IGNORE_ALL)) {
+                val key = entry.key as? AEItemKey ?: continue
+                if (key.item !== item || entry.longValue <= 0L) continue
+                if (filter(key.readOnlyStack)) total += entry.longValue
+            }
+        }
+        val rest = unindexed
+        if (rest != null) {
+            for (entry in snap) {
+                val key = entry.key as? AEItemKey ?: continue
+                if (entry.longValue > 0L && key.item in rest && filter(key.readOnlyStack)) total += entry.longValue
+            }
+        }
         return total
     }
 
@@ -301,9 +356,9 @@ object Ae2Storage {
     fun previewStacks(h: Ae2ItemStorageHandle, filter: (ItemStack) -> Boolean, maxCount: Long, maxStacks: Int): Pair<List<ItemStack>, Boolean> {
         val out = ArrayList<ItemStack>()
         var remaining = maxCount
-        forEachItem(h, { true }) { key, available ->
+        forEachItemKey(h) { key, available ->
             if (remaining <= 0L) return out to false
-            if (!filter(key.readOnlyStack)) return@forEachItem
+            if (!filter(key.readOnlyStack)) return@forEachItemKey
             if (out.size >= maxStacks) return out to false
             val take = minOf(remaining, available, Int.MAX_VALUE.toLong())
             out += key.toStack(take.toInt())
@@ -315,7 +370,7 @@ object Ae2Storage {
     /** Visit matching item types as one-item templates with their counts, in snapshot
      *  order, until [visit] returns false. */
     fun forEachStack(h: Ae2ItemStorageHandle, filter: (ItemStack) -> Boolean, visit: (ItemStack, Long) -> Boolean) {
-        forEachItem(h, { true }) { key, n ->
+        forEachItemKey(h) { key, n ->
             if (filter(key.readOnlyStack) && !visit(key.toStack(1), n)) return
         }
     }
@@ -442,11 +497,11 @@ object Ae2Storage {
     ): Long {
         var remaining = maxCount
         var moved = 0L
-        forEachItem(src, { true }) { key, available ->
+        forEachItemKey(src) { key, available ->
             if (remaining <= 0L || damien.nodeworks.platform.MoveDeadline.expired()) return moved
-            if (!filter(key.readOnlyStack)) return@forEachItem
+            if (!filter(key.readOnlyStack)) return@forEachItemKey
             val got = src.me.extract(key, minOf(remaining, available), Actionable.MODULATE, source)
-            if (got <= 0L) return@forEachItem
+            if (got <= 0L) return@forEachItemKey
             noteChange(src.me, key, -got)
             val put = try {
                 dst.me.insert(key, got, Actionable.MODULATE, source)

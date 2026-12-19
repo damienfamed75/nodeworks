@@ -70,6 +70,9 @@ object NetworkStorageHelper {
         snapshot: NetworkSnapshot,
         predicate: (net.minecraft.world.item.ItemStack) -> Boolean,
         channel: ChannelFilter = ChannelFilter.All,
+        /** When set, only stacks of these items can pass [predicate], so storage
+         *  indexed by item counts just their entries. */
+        items: Set<net.minecraft.world.item.Item>? = null,
     ): Long {
         var total = 0L
         val visited = HashSet<BlockPos>()
@@ -78,7 +81,8 @@ object NetworkStorageHelper {
             val cap = card.capability as? StorageSideCapability ?: continue
             if (!visited.add(cap.adjacentPos)) continue
             val storage = getStorage(level, card) ?: continue
-            total += PlatformServices.storage.countStacksByPredicate(storage, predicate)
+            total += if (items != null) PlatformServices.storage.countStacksOfItems(storage, items, predicate)
+                else PlatformServices.storage.countStacksByPredicate(storage, predicate)
         }
         return total
     }
@@ -88,7 +92,8 @@ object NetworkStorageHelper {
         snapshot: NetworkSnapshot,
         predicate: (net.minecraft.world.item.ItemStack) -> Boolean,
         channel: ChannelFilter = ChannelFilter.All,
-    ): Int = countItems(level, snapshot, predicate, channel)
+        items: Set<net.minecraft.world.item.Item>? = null,
+    ): Int = countItems(level, snapshot, predicate, channel, items)
         .coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
 
     /** Int-saturating [countItems]. Modded storage can report counts past

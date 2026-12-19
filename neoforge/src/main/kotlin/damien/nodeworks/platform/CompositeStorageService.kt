@@ -141,6 +141,17 @@ class CompositeStorageService(private val base: NeoForgeStorageService) : Storag
         return if (a != null) Ae2Storage.countStacksByPredicate(a, filter) else base.countStacksByPredicate(storage, filter)
     }
 
+    override fun forEachVariantOf(storage: ItemStorageHandle, item: Item, visit: (net.minecraft.core.component.DataComponentPatch, Long) -> Unit) {
+        val a = ae2(storage)
+        if (a != null) Ae2Storage.forEachVariantOf(a, item, visit) else base.forEachVariantOf(storage, item, visit)
+    }
+
+    override fun countStacksOfItems(storage: ItemStorageHandle, items: Set<Item>, filter: (ItemStack) -> Boolean): Long {
+        val a = ae2(storage)
+        return if (a != null) Ae2Storage.countStacksOfItems(a, items, filter)
+            else base.countStacksOfItems(storage, items, filter)
+    }
+
     override fun insertItemStack(storage: ItemStorageHandle, stack: ItemStack): Int {
         val a = ae2(storage)
         return if (a != null) Ae2Storage.insertItemStack(a, stack) else base.insertItemStack(storage, stack)

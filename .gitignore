@@ -45,3 +45,6 @@ replay_*.log
 .claude/
 .claude.json
 CLAUDE.md
+
+# Minecraft log written by unit tests that bootstrap vanilla
+common/logs/

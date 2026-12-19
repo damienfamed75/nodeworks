@@ -107,6 +107,11 @@ class CardHandle private constructor(
             return parsed
         }
 
+        /** The parsed rule [matchesFilter] tests a stack against, from the same cache, so code
+         *  that works out what a rule can match sees the very parse the matcher uses. */
+        internal fun parsedRule(filter: String, registries: net.minecraft.core.HolderLookup.Provider): FilterRule =
+            cachedRule(filter, registries)
+
         /** Best-effort parse when no registries are available. Drops the
          *  `[components]` portion so the surviving shape (id / tag / regex /
          *  namespace / sigil) still works for legacy id-only callers. */
