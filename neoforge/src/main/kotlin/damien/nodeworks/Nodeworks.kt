@@ -107,6 +107,8 @@ class Nodeworks(modBus: IEventBus, container: ModContainer) {
         // A tag rule in `network:recipes` may match other sets once tags change.
         NeoForge.EVENT_BUS.addListener { _: net.neoforged.neoforge.event.TagsUpdatedEvent ->
             damien.nodeworks.script.RecipeHandlerRule.onTagsReloaded()
+            // Tags decide which items an ingredient accepts, so remembered recipe matches may change.
+            damien.nodeworks.script.CraftingRecipeCache.clear()
         }
 
         // Register client setup (bypasses KFF's AutoKotlinEventBusSubscriber). Gated
@@ -1303,6 +1305,7 @@ class Nodeworks(modBus: IEventBus, container: ModContainer) {
 
     private fun onServerStopping(event: net.neoforged.neoforge.event.server.ServerStoppingEvent) {
         damien.nodeworks.script.ResumeScheduler.onServerStop()
+        damien.nodeworks.script.CraftingRecipeCache.clear()
         // Drop the block-handler index. Entries are repopulated on chunk
         // load via ProcessingHandlerBlockEntity.setLevel, so a fresh index
         // is the right starting state for the next world load.

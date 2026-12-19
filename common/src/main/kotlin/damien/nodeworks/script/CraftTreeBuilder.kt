@@ -8,7 +8,6 @@ import net.minecraft.resources.Identifier
 import net.minecraft.server.level.ServerLevel
 import net.minecraft.world.item.ItemStack
 import net.minecraft.world.item.crafting.CraftingInput
-import net.minecraft.world.item.crafting.RecipeType
 
 /**
  * Builds a craft dependency tree without actually crafting.
@@ -560,10 +559,7 @@ object CraftTreeBuilder {
     ): Pair<List<ItemStack>, Boolean> {
         if (!allowSubstitutions) return recipe to false
 
-        val rm = level.recipeAccess() ?: return recipe to false
-        val input = CraftingInput.of(3, 3, recipe)
-        val holder = rm.getRecipeFor(RecipeType.CRAFTING, input, level).orElse(null)
-            ?: return recipe to false
+        val holder = CraftingRecipeCache.find(level, recipe) ?: return recipe to false
         val placement = holder.value().placementInfo()
         val candidatesPerIngredient: List<List<String>> = placement.ingredients().map { ing ->
             @Suppress("DEPRECATION")
@@ -805,10 +801,8 @@ object CraftTreeBuilder {
      *  output count. Returns 1 if no matching recipe (safe default, planner will still fail
      *  downstream with a clearer error). */
     private fun resolveRecipeOutputCount(recipe: List<ItemStack>, level: ServerLevel): Int {
-        val rm = level.recipeAccess() ?: return 1
+        val holder = CraftingRecipeCache.find(level, recipe) ?: return 1
         val input = CraftingInput.of(3, 3, recipe)
-        val holder = rm.getRecipeFor(RecipeType.CRAFTING, input, level).orElse(null)
-            ?: return 1
         val result = holder.value().assemble(input)
         return if (result.isEmpty) 1 else result.getCount()
     }
