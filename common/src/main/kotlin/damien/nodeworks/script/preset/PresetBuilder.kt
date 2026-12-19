@@ -134,12 +134,10 @@ abstract class PresetBuilder<TSelf : PresetBuilder<TSelf>>(
 
     fun isRunning(): Boolean = isRunningFlag
 
+    /** Starts on the quietest tick of the interval, so many presets started together
+     *  don't all run on the same tick and stack their cost into one lag spike. */
     private fun scheduleTask() {
-        taskId = when (intervalTicks) {
-            1 -> engine.scheduler.addTick { safeTick() }
-            20 -> engine.scheduler.addSecond { safeTick() }
-            else -> engine.scheduler.addRepeating(intervalTicks) { safeTick() }
-        }
+        taskId = engine.scheduler.addStaggered(intervalTicks) { safeTick() }
     }
 
     private fun cancelTask() {
