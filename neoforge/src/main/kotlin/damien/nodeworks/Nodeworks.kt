@@ -1237,6 +1237,7 @@ class Nodeworks(modBus: IEventBus, container: ModContainer) {
             cache.tick()
         }
         damien.nodeworks.script.NetworkInventoryCache.evictOrphans(tickCount.toLong())
+        damien.nodeworks.platform.PlatformServices.storage.tickAgedCopies()
         damien.nodeworks.script.NetworkRateLimits.evictIdle(tickCount.toLong())
         // One slice of the variant hash memo's sweep, so it progresses on a quiet network
         // and never has to walk the whole memo in one go.
@@ -1303,6 +1304,7 @@ class Nodeworks(modBus: IEventBus, container: ModContainer) {
 
     private fun onServerStopping(event: net.neoforged.neoforge.event.server.ServerStoppingEvent) {
         damien.nodeworks.script.ResumeScheduler.onServerStop()
+        damien.nodeworks.platform.PlatformServices.storage.clearAgedCopies()
         // Drop the block-handler index. Entries are repopulated on chunk
         // load via ProcessingHandlerBlockEntity.setLevel, so a fresh index
         // is the right starting state for the next world load.

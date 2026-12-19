@@ -66,6 +66,16 @@ abstract class PresetBuilder<TSelf : PresetBuilder<TSelf>>(
         return moved
     }
 
+    /** Give this run its full move time from now. A preset calls it after work that is not
+     *  moving (counting stock), so a slow count doesn't leave its moves no time. */
+    protected fun restartMoveClock() {
+        runDeadline = System.nanoTime() +
+            damien.nodeworks.script.ServerPolicy.current.maxItemMoveMsPerTickPerNetwork.coerceAtLeast(1L) * 1_000_000L
+    }
+
+    /** Whether this run still has time to move, see [capped]. */
+    protected fun moveTimeLeft(): Boolean = runDeadline - System.nanoTime() > 0L
+
     /** [capped] for fluids, in millibuckets. Shares the run's deadline with the items. */
     protected fun cappedFluid(maxMb: Long, move: (Long) -> Long): Long {
         val allowed = minOf(maxMb, runFluidLeft)
@@ -167,8 +177,7 @@ abstract class PresetBuilder<TSelf : PresetBuilder<TSelf>>(
         }
         runItemsLeft = damien.nodeworks.script.NetworkBudget.presetRunCap()
         runFluidLeft = MAX_FLUID_MB_PER_RUN
-        runDeadline = System.nanoTime() +
-            damien.nodeworks.script.ServerPolicy.current.maxItemMoveMsPerTickPerNetwork.coerceAtLeast(1L) * 1_000_000L
+        restartMoveClock()
         try {
             tickOnce()
         } catch (e: LuaError) {
