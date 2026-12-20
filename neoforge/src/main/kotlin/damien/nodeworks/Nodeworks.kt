@@ -878,6 +878,18 @@ class Nodeworks(modBus: IEventBus, container: ModContainer) {
                 entity.setParallel(payload.enabled)
             }
         }
+        registrar.playToServer(
+            damien.nodeworks.network.MultiProcessingHandlerSetDistributedPayload.TYPE,
+            damien.nodeworks.network.MultiProcessingHandlerSetDistributedPayload.CODEC,
+        ) { payload, context ->
+            context.enqueueWork {
+                val player = context.player()
+                val level = player.level() as? ServerLevel ?: return@enqueueWork
+                if (!player.blockPosition().closerThan(payload.pos, 8.0)) return@enqueueWork
+                val entity = level.getBlockEntity(payload.pos) as? damien.nodeworks.block.entity.MultiProcessingHandlerBlockEntity ?: return@enqueueWork
+                entity.setDistributed(payload.enabled)
+            }
+        }
 
         registrar.playToServer(SetCardNamePayload.TYPE, SetCardNamePayload.CODEC) { payload, context ->
             context.enqueueWork {

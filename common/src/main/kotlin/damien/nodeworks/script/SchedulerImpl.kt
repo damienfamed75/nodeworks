@@ -185,6 +185,13 @@ class SchedulerImpl(
         return pendingJobs.any { !it.passive && it.machines.any(machines::contains) }
     }
 
+    /** Every machine an active (non-passive) pending job waits on. */
+    fun busyMachines(): Set<net.minecraft.core.GlobalPos> {
+        val busy = HashSet<net.minecraft.core.GlobalPos>()
+        for (job in pendingJobs) if (!job.passive) busy += job.machines
+        return busy
+    }
+
     /** Remove a pending poll registered via [addPendingJob]. Returns true if it was
      *  present. Called by the CPU to unwind `job:pull` side effects when the handler's
      *  inserts failed and we're about to retry the invocation. */

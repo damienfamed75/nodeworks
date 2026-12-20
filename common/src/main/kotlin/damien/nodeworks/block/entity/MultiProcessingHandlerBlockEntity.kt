@@ -56,6 +56,20 @@ class MultiProcessingHandlerBlockEntity(
         markDirtyAndSync()
     }
 
+    /** On by default: a call shares its batches out over the machines, 40 batches on eight
+     *  furnaces five apiece. Off, a call fills one machine before the next gets any and
+     *  picks a machine no job is running in first, for machines that each run a large
+     *  batch at once, where two recipes in two machines beat one recipe split over both. */
+    private var distributedMode: Boolean = true
+
+    override val distributed: Boolean get() = distributedMode
+
+    fun setDistributed(enabled: Boolean) {
+        if (distributedMode == enabled) return
+        distributedMode = enabled
+        markDirtyAndSync()
+    }
+
     override fun boundSetNames(): List<String> = if (tagMode) emptyList() else boundSets.toList()
 
     override fun boundRecipeTags(): List<String> = if (tagMode && boundTag.isNotEmpty()) listOf(boundTag) else emptyList()
@@ -117,6 +131,7 @@ class MultiProcessingHandlerBlockEntity(
         super.saveAdditional(output)
         output.putInt("inputChannel", inputChannel.id)
         output.putBoolean("parallel", parallel)
+        output.putBoolean("distributed", distributedMode)
         output.putInt("boundCount", boundSets.size)
         for ((index, name) in boundSets.withIndex()) output.putString("bound$index", name)
         output.putBoolean("tagMode", tagMode)
@@ -128,6 +143,7 @@ class MultiProcessingHandlerBlockEntity(
         inputChannel = runCatching { DyeColor.byId(input.getIntOr("inputChannel", DyeColor.BLUE.id)) }
             .getOrDefault(DyeColor.BLUE)
         parallel = input.getBooleanOr("parallel", false)
+        distributedMode = input.getBooleanOr("distributed", true)
         boundSets.clear()
         // Bounded by the config's ceiling, not its current value, so lowering the
         // cap later never silently drops sets a world already bound.

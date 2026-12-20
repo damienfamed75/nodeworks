@@ -101,6 +101,12 @@ If you want to change this you can press the **Parallel** toggle switch which le
 
 ![](../assets/images/parallel_toggle.png)
 
+## Distributed Mode
+
+By default each craft is shared out over every machine behind the input cards, so 40 batches on eight furnaces cook five apiece. A batch is never split across two machines, and machines on higher-priority cards fill first.
+
+Some machines run a large batch at once. Spreading one recipe over two of them gains nothing, and it is better if each runs a different recipe. Turn the **Distributed** toggle off and a craft fills one machine before the next gets any, choosing a machine no craft is running in first. With **Parallel** on as well, a second recipe then goes to a second machine instead of queuing behind the first.
+
 ## Compared to the Processing Handler
 
 Use a <ItemLink id="processing_handler" /> when one recipe wants its own

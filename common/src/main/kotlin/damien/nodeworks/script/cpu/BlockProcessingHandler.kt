@@ -158,8 +158,18 @@ object BlockProcessingHandler {
         // input (one chest per ingredient) are the cards filled as one pool, as before.
         // Machines in card priority order, so the ones probed first are the ones that get
         // batches first, and a large bank is only probed as far as the batches reach.
-        val machines = machineGroups(slots).sortedByDescending { it.topPriority }
-        val bank = MachineBank(IntArray(machines.size) { machines[it].topPriority }) { i ->
+        // Out of Distributed mode a call fills one machine before the next, for machines
+        // that run a large batch at once, and the machines no job is running in come first
+        // within a priority, so two recipes run in two machines instead of queuing in one.
+        val distributed = handlerBE.distributed
+        val grouped = machineGroups(slots)
+        val machines = if (distributed) grouped.sortedByDescending { it.topPriority } else {
+            val busy = damien.nodeworks.script.ResumeScheduler.scheduler.busyMachines()
+            val dim = handlerLevel.dimension()
+            grouped.sortedWith(compareByDescending<Machine> { it.topPriority }
+                .thenBy { net.minecraft.core.GlobalPos.of(dim, it.pos) in busy })
+        }
+        val bank = MachineBank(IntArray(machines.size) { machines[it].topPriority }, spread = distributed) { i ->
             probeMachine(handlerLevel, machines[i].slots, maxBatches)
         }
         val outcome = bank.dispatch(maxBatches, waitForPeers = {
@@ -192,9 +202,9 @@ object BlockProcessingHandler {
         val cards: List<CardSnapshot>,
     )
 
-    /** One machine: the block its cards face, the recipe's slots narrowed to its cards, and
+    /** One machine: the block its cards face ([pos]), the recipe's slots narrowed to its cards, and
      *  the highest priority among those cards, an upper bound on its [MachineProbe.priority]. */
-    private class Machine(val slots: List<StepSlot>) {
+    private class Machine(val pos: net.minecraft.core.BlockPos, val slots: List<StepSlot>) {
         val topPriority: Int = slots.maxOf { slot ->
             slot.cards.maxOf { (it.capability as? damien.nodeworks.card.StorageSideCapability)?.priority ?: 0 }
         }
@@ -209,7 +219,7 @@ object BlockProcessingHandler {
         val order = LinkedHashSet<net.minecraft.core.BlockPos>()
         for (cards in bySlot) order += cards.keys
         return order.filter { pos -> bySlot.all { pos in it } }.map { pos ->
-            Machine(slots.mapIndexed { i, slot ->
+            Machine(pos, slots.mapIndexed { i, slot ->
                 StepSlot(slot.ingredient, slot.key, slot.color, slot.perBatch, bySlot[i].getValue(pos))
             })
         }

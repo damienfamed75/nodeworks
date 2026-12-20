@@ -1300,6 +1300,20 @@ data class MultiProcessingHandlerSetParallelPayload(val pos: BlockPos, val enabl
     override fun type() = TYPE
 }
 
+/** C2S: share a Multi-Processing Handler's batches over its machines, or fill one machine at a time. */
+data class MultiProcessingHandlerSetDistributedPayload(val pos: BlockPos, val enabled: Boolean) : CustomPacketPayload {
+    companion object {
+        val TYPE: CustomPacketPayload.Type<MultiProcessingHandlerSetDistributedPayload> = CustomPacketPayload.Type(
+            Identifier.fromNamespaceAndPath("nodeworks", "mphandler_set_distributed")
+        )
+        val CODEC: StreamCodec<FriendlyByteBuf, MultiProcessingHandlerSetDistributedPayload> = CustomPacketPayload.codec(
+            { p, buf -> buf.writeBlockPos(p.pos); buf.writeBoolean(p.enabled) },
+            { buf -> MultiProcessingHandlerSetDistributedPayload(buf.readBlockPos(), buf.readBoolean()) }
+        )
+    }
+    override fun type() = TYPE
+}
+
 /** C2S: bind or unbind one recipe tag on a Multi-Processing Handler in Tags mode. */
 data class MultiProcessingHandlerToggleTagPayload(val pos: BlockPos, val recipeTag: String, val selected: Boolean) : CustomPacketPayload {
     companion object {

@@ -144,4 +144,34 @@ class MachineBankTest {
         assertEquals(40L, attempt(intArrayOf(10, 0), 40))
         assertEquals(1L, attempt(intArrayOf(0, 0), 1))
     }
+
+    @Test
+    fun focusedBankFillsOneMachineAndProbesNoFurther() {
+        val probed = mutableListOf<Int>()
+        val delivered = LongArray(8)
+        val bank = MachineBank(IntArray(8), spread = false) {
+            probed += it
+            MachineProbe(64, 0, true)
+        }
+        val result = bank.dispatch(40, waitForPeers = { error("a focused bank never waits") }) { i, share ->
+            delivered[i] += share
+            StepOutcome(share, null, false)
+        }
+        assertEquals(40L, result?.sent)
+        assertArrayEquals(longArrayOf(40, 0, 0, 0, 0, 0, 0, 0), delivered)
+        assertEquals(listOf(0), probed)
+    }
+
+    @Test
+    fun focusedBankOverflowsIntoTheNextMachine() {
+        val delivered = LongArray(3)
+        val bank = MachineBank(IntArray(3), spread = false) { MachineProbe(if (it == 0) 16 else 64, 0, true) }
+        val result = bank.dispatch(40) { i, share ->
+            val accepted = if (i == 1) minOf(share, 10L) else share
+            delivered[i] += accepted
+            StepOutcome(accepted, null, accepted < share)
+        }
+        assertEquals(40L, result?.sent)
+        assertArrayEquals(longArrayOf(16, 10, 14), delivered)
+    }
 }
