@@ -111,6 +111,13 @@ other), and arrange heat sources so each Coolant has only one or two
 heat faces to deal with. Then add Substrate on the remaining Buffer/
 Co-Processor faces to crank the speed.
 
+## Multiple CPUs
+
+With several CPUs on one network, each craft goes to the **smallest idle CPU
+whose buffer can hold it**. Among CPUs with the same buffer size, the fastest
+one wins. So a few small CPUs keep everyday crafts and auto-restocking off your
+big CPU, and it stays free for the crafts only it can run.
+
 ## Recipes
 
 <Row>

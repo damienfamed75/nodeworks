@@ -77,6 +77,9 @@ object CpuFeasibility {
                         leaves += c
                         if (node.bufferTypes > 1) extraTypes += node.bufferTypes - 1
                     } else {
+                        // Guaranteed byproducts of a process step stay in the buffer too.
+                        uniqueTypes.addAll(node.byproductKeys)
+                        val output = c + node.byproductCount
                         // A step that puts out more than it takes in grows the buffer.
                         var input = 0L
                         // A child's batch surplus stays in the buffer, the step doesn't use it.
@@ -85,7 +88,7 @@ object CpuFeasibility {
                                 input += (child.count - child.surplus).coerceAtLeast(0).toLong()
                             }
                         }
-                        if (c > input) growth += c - input
+                        if (output > input) growth += output - input
                     }
                 }
             }

@@ -51,6 +51,12 @@ object CraftTreeBuilder {
          *  a recipe yields whole batches. They stay in the buffer, the parent doesn't
          *  use them. */
         val surplus: Int = 0,
+        /** For process nodes: the guaranteed outputs other than the requested one, all
+         *  batches together. The job holds them in the buffer like the main output, so
+         *  [damien.nodeworks.script.cpu.CpuFeasibility] counts them toward the peak. */
+        val byproductCount: Long = 0L,
+        /** Buffer keys of [byproductCount], each one a type the buffer must hold. */
+        val byproductKeys: List<damien.nodeworks.script.BufferKey.Key> = emptyList(),
         /** Component patch identifying the requested variant. Empty for
          *  plain items (the common case). Carries through to the planner so
          *  Pull ops can filter storage by component, e.g. asking specifically
@@ -259,7 +265,14 @@ object CraftTreeBuilder {
 
             // Processing APIs can yield >1 per batch (e.g. a smelting handler that produces
             // 9 nuggets per ingot). Round request up to a whole batch, same as Instruction Sets.
-            val matchingOutput = api.outputs.firstOrNull { !it.optional && it.itemId == itemId }
+            // A set can make two variants of one item (Strength and Healing potions), so a
+            // request with components matches the output with the same components. Any
+            // other guaranteed output, the other variant included, is a byproduct below.
+            val requestedHash = if (componentsPatch.size() > 0) damien.nodeworks.script.BufferKey.componentsHash(componentsPatch) else null
+            val matchingOutput =
+                requestedHash?.let { h ->
+                    api.outputs.firstOrNull { !it.optional && it.itemId == itemId && damien.nodeworks.script.BufferKey.componentsHash(it.stack) == h }
+                } ?: api.outputs.firstOrNull { !it.optional && it.itemId == itemId }
             val perBatch = matchingOutput?.count?.coerceAtLeast(1) ?: 1
             val batches = (count + perBatch - 1) / perBatch
             val actualCount = batches * perBatch
@@ -292,12 +305,21 @@ object CraftTreeBuilder {
                 else matchingOutput?.stack?.componentsPatch ?: net.minecraft.core.component.DataComponentPatch.EMPTY
             val rootName = if (componentsPatch.size() > 0) itemName else getItemName(itemId, rootPatch)
             val source = if (hasHandler) "process_template" else "process_no_handler"
+            // Every other guaranteed output lands in the buffer too (ProcessingJob holds
+            // all non-optional outputs), so feasibility has to count it.
+            val byproducts = api.outputs.filter { !it.optional && it !== matchingOutput }
+            val byproductCount = byproducts.sumOf { it.count.toLong() } * batches
+            val byproductKeys = byproducts
+                .map { damien.nodeworks.script.BufferKey.Key(it.itemId, damien.nodeworks.script.BufferKey.componentsHash(it.stack)) }
+                .distinct()
             visited.remove(variantKey)
             return CraftTreeNode(
                 itemId, rootName, actualCount, source, api.name, resolvedBy, availableFromStorage, children,
                 resolvedInputs = resolvedInputs,
                 componentsPatch = rootPatch,
                 surplus = actualCount - count,
+                byproductCount = byproductCount,
+                byproductKeys = byproductKeys,
             )
         }
 

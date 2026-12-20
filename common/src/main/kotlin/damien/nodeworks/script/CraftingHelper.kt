@@ -3,6 +3,7 @@ package damien.nodeworks.script
 import damien.nodeworks.block.entity.CraftingCoreBlockEntity
 import damien.nodeworks.network.NetworkSnapshot
 import damien.nodeworks.script.cpu.CpuFeasibility
+import damien.nodeworks.script.cpu.CpuSelection
 import damien.nodeworks.script.cpu.CraftPlan
 import damien.nodeworks.script.cpu.CraftPlanner
 import net.minecraft.core.BlockPos
@@ -137,7 +138,7 @@ object CraftingHelper {
         return positions.any { pos ->
             if (pos !in onNetwork || !level.isLoaded(pos)) return@any false
             val cpu = level.getBlockEntity(pos) as? CraftingCoreBlockEntity
-            cpu != null && cpu.isFormed && cpu.scheduler.isIdle
+            cpu != null && cpu.isFormed && cpu.scheduler.isIdle && !cpu.isCrafting
         }
     }
 
@@ -287,7 +288,7 @@ object CraftingHelper {
     }
 
     /** Message [selectFeasibleCpu] gives when every CPU that fits the craft is busy. */
-    const val ALL_CPUS_BUSY = "All Crafting CPUs that can fit this craft are busy. Wait for one to finish or add more CPUs."
+    const val ALL_CPUS_BUSY = CpuSelection.ALL_BUSY
 
     /** Whether a craft on [snapshot]'s network could start right now, whatever its tree. */
     enum class CpuAvailability { IDLE, ALL_BUSY, NONE_FORMED }
@@ -302,7 +303,7 @@ object CraftingHelper {
             val cpu = level.getBlockEntity(cpuSnap.pos) as? CraftingCoreBlockEntity ?: continue
             if (!cpu.isFormed) continue
             anyFormed = true
-            if (cpu.scheduler.isIdle) return CpuAvailability.IDLE
+            if (cpu.scheduler.isIdle && !cpu.isCrafting) return CpuAvailability.IDLE
         }
         return if (anyFormed) CpuAvailability.ALL_BUSY else CpuAvailability.NONE_FORMED
     }
@@ -317,14 +318,13 @@ object CraftingHelper {
     // =====================================================================
 
     /**
-     * Iterate every CPU on the network, return the highest-capacity CPU that is:
-     *   - formed (has at least one Buffer block)
-     *   - has at least one idle scheduler thread (can accept a new craft *right now*,
-     *     checked against live state, not the snapshot's stale `isBusy` flag)
-     *   - feasible for the given craft tree (passes [CpuFeasibility.check])
+     * Return the CPU [CpuSelection.select] picks among the network's formed CPUs: the
+     * smallest buffer that fits the craft and is free right now, the fastest among
+     * equal buffers. All values are read live from the block entities, the snapshot's
+     * capacity and `isBusy` flag may be stale.
      *
-     * If no CPU satisfies all three, sets [lastFailReason] with the best available
-     * diagnostic and returns null.
+     * If no CPU qualifies, sets [lastFailReason] with the best available diagnostic and
+     * returns null.
      */
     private fun selectFeasibleCpu(
         level: ServerLevel,
@@ -337,37 +337,34 @@ object CraftingHelper {
             return null
         }
 
-        // Highest-capacity first so the first rejection we record is the most informative.
-        val ordered = cpuSnaps.sortedByDescending { it.bufferCapacity }
-
-        var bestInfeasibleReason: String? = null
-        val busyFitting = ArrayList<BlockPos>()
-        // The tree is the same for every CPU, walk it once and compare per CPU.
-        val analysis = CpuFeasibility.analyze(tree)
-
-        for (cpuSnap in ordered) {
-            val cpu = level.getBlockEntity(cpuSnap.pos) as? CraftingCoreBlockEntity ?: continue
-            if (!cpu.isFormed) continue
-
-            val feasibility = CpuFeasibility.check(analysis, cpu.bufferCapacity, cpu.bufferTypesCapacity)
-            if (!feasibility.ok) {
-                if (bestInfeasibleReason == null) bestInfeasibleReason = feasibility.reason
-                continue
+        // A CPU in an unloaded chunk is never looked up, that would load its chunk.
+        val candidates = cpuSnaps
+            .filter { level.isLoaded(it.pos) }
+            .mapNotNull { level.getBlockEntity(it.pos) as? CraftingCoreBlockEntity }
+            .filter { it.isFormed }
+            .map { cpu ->
+                CpuSelection.Candidate(
+                    cpu = cpu,
+                    stats = CpuSelection.Stats(cpu.bufferCapacity, cpu.throttle, cpu.scheduler.threadCount, cpu.blockPos.asLong()),
+                    typesCapacity = cpu.bufferTypesCapacity,
+                    countUsed = cpu.bufferUsed,
+                    typesUsed = cpu.bufferTypesUsed,
+                    // A scripted craft waiting for its callback leaves the scheduler idle
+                    // but still owns the buffer, `isCrafting` stays set until it is done.
+                    accepting = cpu.scheduler.isIdle && !cpu.isCrafting,
+                    ticking = level.shouldTickBlocksAt(cpu.blockPos),
+                )
             }
 
-            // Live check against the scheduler, snapshot's isBusy may be stale for
-            // crafts submitted between snapshot build and this check.
-            if (cpu.scheduler.isIdle) return cpu
-            busyFitting.add(cpu.blockPos)
+        // The tree is the same for every CPU, walk it once and compare per CPU.
+        val analysis = CpuFeasibility.analyze(tree)
+        return when (val outcome = CpuSelection.select(candidates) { count, types -> CpuFeasibility.check(analysis, count, types) }) {
+            is CpuSelection.Outcome.Chosen -> outcome.cpu
+            is CpuSelection.Outcome.Rejected -> {
+                lastFailReason = outcome.reason
+                if (outcome.reason == ALL_CPUS_BUSY) lastBusyFittingCpus = outcome.busyFitting.map { it.blockPos }
+                null
+            }
         }
-        val feasibleButBusy = busyFitting.isNotEmpty()
-        if (feasibleButBusy) lastBusyFittingCpus = busyFitting
-
-        lastFailReason = when {
-            feasibleButBusy -> ALL_CPUS_BUSY
-            bestInfeasibleReason != null -> bestInfeasibleReason
-            else -> "No Crafting CPU on the network has enough buffer capacity."
-        }
-        return null
     }
 }
